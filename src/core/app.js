@@ -43,6 +43,7 @@ const { SystemMessageQueueStore } = require("./system-message-queue-store");
 const { SystemMessageDispatcher } = require("./system-message-dispatcher");
 const { TimelineScreenshotQueueStore } = require("./timeline-screenshot-queue-store");
 const { TurnGateStore } = require("./turn-gate-store");
+const { BackendHandoff } = require("./backend-handoff");
 const { ReminderQueueStore } = require("../adapters/channel/weixin/reminder-queue-store");
 const { ChannelRouter } = require("./channel-router");
 const { LastActiveChannelStore } = require("./last-active-channel-store");
@@ -106,7 +107,7 @@ function buildEnabledChannels(config, { identityMapStore }) {
 }
 
 class CyberbossApp {
-  constructor(config) {
+  constructor(config, { backendAdapters = null } = {}) {
     this.config = config;
     this.identityMapStore = new IdentityMapStore({ filePath: config.identityMapFile });
     this.lastActiveChannelStore = new LastActiveChannelStore({ filePath: config.lastActiveChannelFile });
@@ -150,6 +151,9 @@ class CyberbossApp {
     this.projectServices.chatMemory = this.chatMemory.memory;
     this.projectServices.promiseMemory = this.chatMemory.promises;
     this.turnGateStore = new TurnGateStore();
+    this.backendHandoff = backendAdapters?.size
+      ? new BackendHandoff({ stateDir: config.stateDir, adapters: backendAdapters })
+      : null;
     this.pendingInboundByScope = new Map();
     this.pendingImageInboundByScope = new Map();
     this.turnBoundaryScopeKeys = new Set();
@@ -631,9 +635,47 @@ class CyberbossApp {
     }
 
     const command = parseChannelCommand(normalized.commandText ?? normalized.text);
+    const handoffBindingKey = this.backendHandoff
+      ? JSON.stringify([bindingKey, sourceChannelId, normalized.chatId || normalized.senderId])
+      : "";
     if (allowCommands && command) {
+      if (command.name === "backend" && this.backendHandoff) {
+        await this.handleBackendCommand({ normalized, command, bindingKey, handoffBindingKey, channel: sourceChannel });
+        return;
+      }
       await this.dispatchChannelCommand(normalized, command, { channelId: sourceChannelId, channel: sourceChannel });
       return;
+    }
+
+    if (handoffBindingKey && normalized.provider !== "system") {
+      const workspaceRoot = this.resolveWorkspaceRoot(bindingKey);
+      let selected;
+      try {
+        selected = this.backendHandoff.selected(handoffBindingKey, workspaceRoot);
+      } catch (error) {
+        await sourceChannel.sendText({
+          userId: normalized.senderId,
+          contextToken: normalized.contextToken,
+          text: `读取后端会话状态失败。\n${error.message}`,
+        });
+        return;
+      }
+      if (selected) {
+        if (normalized.attachments?.length) {
+          await sourceChannel.sendText({
+            userId: normalized.senderId,
+            contextToken: normalized.contextToken,
+            text: "模拟后端目前只接收文字。",
+          });
+          return;
+        }
+        await this.routePreparedInbound({
+          bindingKey: handoffBindingKey,
+          workspaceRoot,
+          prepared: { ...normalized, channelId: sourceChannelId, originalText: normalized.text, backendId: selected },
+        });
+        return;
+      }
     }
 
     // 关键词触发：扫描用户消息中的亲密/情绪关键词，自动提升对应驱动
@@ -694,6 +736,44 @@ class CyberbossApp {
     await this.routePreparedInbound({ bindingKey, workspaceRoot, prepared });
   }
 
+  async handleBackendCommand({ normalized, command, bindingKey, handoffBindingKey, channel }) {
+    const workspaceRoot = this.resolveWorkspaceRoot(bindingKey);
+    const [requested, action, ...extra] = normalizeCommandName(command.args).split(/\s+/);
+    const handoff = this.backendHandoff;
+    const replaceThread = action === "new";
+    const invalid = extra.length || (action && !replaceThread)
+      || (requested === "default" ? action : !handoff.adapters.has(requested));
+    let text;
+    try {
+      if (invalid) {
+        const selected = handoff.selected(handoffBindingKey, workspaceRoot) || "default";
+        text = `当前后端：${selected}\n用 /backend <${[...handoff.adapters.keys(), "default"].join("|")}> 切换。`;
+      } else if (this.isTurnDispatchBlocked(bindingKey, workspaceRoot)
+          || this.isTurnDispatchBlocked(handoffBindingKey, workspaceRoot)
+          || this.hasPendingInboundMessage(bindingKey, workspaceRoot)
+          || this.hasPendingInboundMessage(handoffBindingKey, workspaceRoot)
+          || this.hasPendingImageInbound(bindingKey, workspaceRoot)) {
+        text = "当前会话正在处理消息或等待审批，请稍后再切。";
+      } else {
+        this.turnGateStore.begin(handoffBindingKey, workspaceRoot);
+        try {
+          await handoff.select({
+            bindingKey: handoffBindingKey,
+            workspaceRoot,
+            backendId: requested === "default" ? "" : requested,
+            replaceThread,
+          });
+          text = `已切到后端 ${requested}。`;
+        } finally {
+          this.turnGateStore.releaseScope(handoffBindingKey, workspaceRoot);
+        }
+      }
+    } catch (error) {
+      text = `切换失败，当前后端仍生效。\n${error.message}`;
+    }
+    await channel.sendText({ userId: normalized.senderId, text, contextToken: normalized.contextToken });
+  }
+
   isTurnDispatchBlocked(bindingKey, workspaceRoot, { ignoreBoundary = false } = {}) {
     const scopeKey = buildScopeKey(bindingKey, workspaceRoot);
     if (!ignoreBoundary && scopeKey && this.turnBoundaryScopeKeys?.has(scopeKey)) {
@@ -707,7 +787,7 @@ class CyberbossApp {
     return threadState?.status === "running" || hasRpcId(threadState?.pendingApproval?.requestId);
   }
 
-  async dispatchPreparedTurn({ bindingKey, workspaceRoot, prepared }) {
+  async dispatchPreparedTurn({ bindingKey, workspaceRoot, prepared, originalMessages }) {
     const pendingScopeKey = this.turnGateStore.begin(bindingKey, workspaceRoot);
     const outboundChannel = this.resolveChannelById(prepared?.channelId)
       || this.resolveChannelForSender(prepared?.senderId)
@@ -719,6 +799,26 @@ class CyberbossApp {
     }).catch(() => {});
 
     try {
+      const backendId = this.backendHandoff && prepared.backendId;
+      if (backendId) {
+        try {
+          const events = await this.backendHandoff.runTurn({ bindingKey, workspaceRoot, backendId, prepared, originalMessages });
+          for (const event of events) {
+            if (event.kind === "message" && event.role === "assistant" && event.text) {
+              await outboundChannel.sendText({ userId: prepared.senderId, text: event.text, contextToken: prepared.contextToken });
+            }
+          }
+        } catch (error) {
+          await outboundChannel.sendText({
+            userId: prepared.senderId,
+            text: `后端 ${backendId} 本轮处理失败。\n${error.message}`,
+            contextToken: prepared.contextToken,
+          }).catch(() => {});
+        } finally {
+          this.turnGateStore.releaseScope(bindingKey, workspaceRoot);
+        }
+        return true;
+      }
       const model = this.runtimeAdapter.getSessionStore().getRuntimeParamsForWorkspace(bindingKey, workspaceRoot).model;
       const runtimeTurn = await this.buildRuntimeTurn({ prepared, model });
       const sendTurn = typeof this.runtimeAdapter.sendTurn === "function"
@@ -1038,6 +1138,7 @@ class CyberbossApp {
       messageId: prepared.messageId,
       contextToken: prepared.contextToken,
       provider: prepared.provider,
+      ...(prepared.backendId ? { channelId: prepared.channelId, backendId: prepared.backendId } : {}),
       originalText: prepared.originalText,
       text: prepared.text,
       attachments: Array.isArray(prepared.attachments) ? prepared.attachments : [],
@@ -1093,12 +1194,17 @@ class CyberbossApp {
       const dispatched = await this.dispatchPreparedTurn({
         bindingKey: pendingDispatch.prepared.bindingKey,
         workspaceRoot: pendingDispatch.prepared.workspaceRoot,
+        ...(pendingDispatch.prepared.backendId ? { originalMessages: pendingDispatch.originalMessages } : {}),
         prepared: {
           workspaceId: pendingDispatch.prepared.workspaceId,
           accountId: pendingDispatch.prepared.accountId,
           senderId: pendingDispatch.prepared.senderId,
           contextToken: pendingDispatch.prepared.contextToken,
           provider: pendingDispatch.prepared.provider,
+          ...(pendingDispatch.prepared.backendId ? {
+            channelId: pendingDispatch.prepared.channelId,
+            backendId: pendingDispatch.prepared.backendId,
+          } : {}),
           originalText: pendingDispatch.prepared.originalText,
           text: pendingDispatch.prepared.text,
           attachments: pendingDispatch.prepared.attachments,
@@ -1141,6 +1247,7 @@ class CyberbossApp {
           workspaceRoot: draft.workspaceRoot,
           messages: batchMessages,
         }),
+        originalMessages: batchMessages,
         remainingMessages,
       };
     }
@@ -1152,6 +1259,7 @@ class CyberbossApp {
           workspaceRoot: draft.workspaceRoot,
           ...queued[0],
         },
+        originalMessages: queued,
         remainingMessages: [],
       };
     }
@@ -1173,6 +1281,7 @@ class CyberbossApp {
           blocks.join("\n\n"),
         ].join("\n").trim(),
       },
+      originalMessages: queued,
       remainingMessages: [],
     };
   }
