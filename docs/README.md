@@ -1,0 +1,389 @@
+# Cyberboss 代码总说明
+
+> 本文是当前仓库的内部代码地图，面向维护 Cyberboss 的人和 Agent。
+> 它帮助新窗口先看懂系统，再按任务进入少量相关文件；它不是人格提示词，也不替代源码、测试、有效配置和运行日志。
+
+最后核对：2026-10-15，依据当前本地工作树。当前工作树包含未提交修改和未跟踪功能，因此本文描述的是“本机当前源码”，不代表某个已发布版本，也不证明相关服务正在运行。
+
+## 1. 先知道 Cyberboss 是什么
+
+Cyberboss 是一个本地优先的个人 Agent 桥接与生活能力运行层。它把微信、Telegram、QQ、IB 等外部入口接到持久化的 Codex 或 Claude Code 线程，并负责：
+
+- 识别消息来自哪个人、渠道和工作区；
+- 找到或创建对应的 runtime 线程；
+- 组装文字、附件、视觉说明和记忆上下文；
+- 串行化同一线程的 turn，处理审批、停止、压缩和失败；
+- 把模型输出送回产生该 turn 的渠道；
+- 通过 system turn 支持提醒、check-in、承诺追踪等主动行为；
+- 向模型提供日记、时间线、日历、纪念物、资料篮子等项目工具。
+
+它不是模型本身，也不是 Stone Memory 本身。模型运行在 Codex 或 Claude Code 中；Stone Memory 是独立项目/运行时，用于更长期的记忆观察、整理和重建。
+
+## 2. 证据与状态标记
+
+本文使用以下标记：
+
+- **IMPLEMENTED**：当前本地源码存在完整调用入口；不等于运行中或已经部署。
+- **VERIFIED**：在注明的范围内有测试或运行证据。
+- **DECIDED-NOT-IMPLEMENTED**：方向已经确认，但当前源码还没有对应实现。
+- **PROPOSAL**：候选方案，尚未确定。
+- **OPEN**：事实或边界仍需检查。
+
+判断优先级：
+
+1. 当前源码、测试和实际运行结果；
+2. 当前 Git diff、有效配置与本地状态；
+3. 本文和专题文档；
+4. 历史计划、聊天总结和旧快照。
+
+计划文档不能证明功能已经实现；源码存在也不能证明运行时已经加载。涉及服务状态、线程绑定、当前模型、端口或数据库时必须重新检查。
+
+## 3. 总体架构
+
+```text
+外部入口
+Weixin / Telegram / QQ / IB
+             |
+             v
+Channel Adapter
+接收、鉴权、规范化、媒体保存、发送与 typing
+             |
+             v
+CyberbossApp
+身份映射 -> binding/workspace -> turn gate -> 上下文组装
+             |
+             v
+Runtime Adapter
+Codex app-server / Codex spawn / Claude Code process
+             |
+             v
+持久线程中的一个 turn
+             |
+             v
+StreamDelivery
+按 turn 找回原渠道 -> 分片/延迟/结构化 action -> 发回用户
+```
+
+旁路能力：
+
+```text
+提醒 / check-in / 承诺 / 日历背景
+             |
+             v
+system-message queue + SystemMessageDispatcher
+             |
+             v
+同一套 binding、turn gate、runtime 和回复投递
+
+Project Tools (MCP)
+             |
+             v
+services/* -> 本地状态 / 外部独立项目 / 当前聊天渠道
+```
+
+## 4. 一条普通消息如何走完
+
+入口位于 [`src/core/app.js`](../src/core/app.js)。典型流程如下：
+
+1. `CyberbossApp.start()` 初始化启用的渠道和 runtime，恢复已绑定线程的订阅。
+2. 每个渠道独立执行 `getUpdates()`；消息进入 `handleIncomingMessageFromChannel()`。
+3. 渠道 adapter 将外部格式规范化为统一字段，例如 `workspaceId`、`accountId`、`senderId`、`contextToken`、`text`、`attachments`。
+4. [`SessionStore`](../src/adapters/runtime/codex/session-store.js) 使用 `workspaceId + accountId + senderId` 形成 binding，再按 `workspaceRoot + runtimeId` 查找线程。
+5. 命令消息进入命令处理；普通消息进入附件保存、视觉处理、记忆注入和 promise 检查。
+6. [`TurnGateStore`](../src/core/turn-gate-store.js) 保证同一 binding/workspace 不并发占用线程；忙时的新消息进入待处理队列。
+7. runtime adapter 将 turn 发送给 Codex 或 Claude Code。
+8. runtime 事件进入 [`StreamDelivery`](../src/core/stream-delivery.js)。回复目标按具体 turn 绑定，避免多渠道之间串线。
+9. turn 完成后释放 gate，继续处理排队消息、system message、自动压缩或失败通知。
+
+附件的文字包络和视觉上下文在 [`src/core/inbound-turn.js`](../src/core/inbound-turn.js) 与 [`src/services/vision-context.js`](../src/services/vision-context.js) 中构建。
+
+## 5. 几个必须分清的核心概念
+
+### Channel
+
+用户消息的外部入口与回复出口。Channel 负责协议，不负责管理 Codex/Claude 线程。
+
+当前本地源码：
+
+| 渠道 | 入口 | 状态与边界 |
+|---|---|---|
+| Weixin | `src/adapters/channel/weixin/` | **IMPLEMENTED**；长轮询、context token、文字和媒体收发 |
+| Telegram | `src/adapters/channel/telegram/` | **IMPLEMENTED**；Bot API、offset、媒体、分片与可选增量投递 |
+| QQ | `src/adapters/channel/qq/` | **IMPLEMENTED**；OneBot WebSocket，依赖外部 NapCat 运行环境 |
+| IB | `src/adapters/channel/ib/` | **IMPLEMENTED（当前本地未跟踪源码）**；本地 OpenAI-compatible HTTP 入口、隔离 binding、延迟整轮回复 |
+| Stardew | 不使用 channel adapter | **IMPLEMENTED + PARTIAL LIVE VERIFIED（本地）**；NagiBridge 负责跟随/感知，`stardew-companion-service` 每三秒轮询并复用 system wake，工具负责游戏内说话；双实例跟随、感知、说话与表情已出现，婚姻/同住项目尚未实现 |
+
+多渠道由 [`ChannelRouter`](../src/core/channel-router.js)、[`IdentityMapStore`](../src/core/identity-map-store.js) 和 [`LastActiveChannelStore`](../src/core/last-active-channel-store.js) 协作。身份关联与回复渠道是两件事：多个外部账号可以映射到同一人，而每个 turn 仍应回复到它自己的来源渠道。
+
+### Runtime
+
+真正执行模型 turn 的后端。
+
+| Runtime | 入口 | 说明 |
+|---|---|---|
+| Codex | `src/adapters/runtime/codex/` | **IMPLEMENTED**；可连接共享 app-server，也可单独 spawn；处理 thread、model、reasoning effort、审批和 reconnect |
+| Claude Code | `src/adapters/runtime/claudecode/` | **IMPLEMENTED**；进程/IPC 适配、事件规范化、项目 MCP 配置和审批 |
+
+`CYBERBOSS_RUNTIME` 选择 runtime。切换 runtime 不应改变上层渠道与命令的业务含义。
+
+### Binding、workspace 与 thread
+
+- **binding**：外部身份在 Cyberboss 中的稳定键，由 `workspaceId + accountId + senderId` 构成。
+- **workspaceRoot**：本次工作的真实目录；同一身份可以绑定多个 workspace。
+- **thread**：Codex 或 Claude Code 中的持久会话。
+- **turn**：线程中的一次输入到完成/失败的执行周期。
+
+线程 ID 按 binding、workspaceRoot 和 runtime 分开保存到 `sessions.json`。Stone Memory 不创建 Cyberboss thread；它只能观察或处理已经存在的会话记录。
+
+### contextToken 与 reply target
+
+`contextToken` 是渠道侧回复上下文，不是 threadId。`StreamDelivery` 以 turn 为优先级绑定 `{channelId, userId, contextToken}`，避免在微信、Telegram、QQ、IB 同时使用时把回复送错地方。
+
+## 6. 主动行为与 system turn
+
+主动行为不是普通用户消息伪装出来的，而是内部 system message：
+
+```text
+Reminder / Check-in / Promise / Calendar trigger
+                     |
+                     v
+SystemMessageQueueStore
+                     |
+                     v
+SystemMessageDispatcher
+                     |
+                     v
+dispatchPreparedTurn()
+```
+
+关键文件：
+
+- [`src/core/system-message-queue-store.js`](../src/core/system-message-queue-store.js)：持久队列；
+- [`src/core/system-message-dispatcher.js`](../src/core/system-message-dispatcher.js)：构建 system action prompt；
+- [`src/app/system-checkin-poller.js`](../src/app/system-checkin-poller.js)：随机 check-in；
+- [`src/app/midnight-trigger.js`](../src/app/midnight-trigger.js)：跨日触发入口；
+- [`src/core/stream-delivery.js`](../src/core/stream-delivery.js)：解析 `silent` / `send_message`，只把允许的内容交给渠道。
+
+同一线程繁忙时，system message 不应抢占；它会保留或重排。任何“定时器触发”都不代表模型一定会发话，最终可以选择 `silent`。
+
+## 7. 记忆、上下文与线程连续性
+
+### Cyberboss 内置 Chat Memory
+
+[`src/services/chat-memory/`](../src/services/chat-memory/) 负责：
+
+- 捕捉用户输入与 assistant turn 结果；
+- 将原始 turn 分块并保存到本地 JSON/JSONL；
+- 本地 embedding、可选 DeepSeek 摘要和 rerank；
+- 在普通入站 turn 中注入相关记忆；
+- 管理 promise 的被动注入与可选主动检查；
+- 为新线程生成可选 recap。
+
+是否启用由 `CYBERBOSS_CHAT_MEMORY_*` 和 `CYBERBOSS_PROMISE_*` 配置决定。源码能力存在不代表当前环境已经启用。
+
+### Stone Memory
+
+仓库根部的 `stmem_core/` 是独立项目副本，不属于 `src/services/chat-memory/`。实际运行副本、数据库和 watcher 可能位于用户状态目录；诊断时必须先辨认开发副本、运行副本和数据库，不能根据本仓库里的目录推断在线状态。
+
+## 8. Project Tools 与生活能力
+
+[`src/tools/create-project-tooling.js`](../src/tools/create-project-tooling.js) 创建服务并交给 [`ProjectToolHost`](../src/tools/tool-host.js)。[`src/tools/mcp-stdio-server.js`](../src/tools/mcp-stdio-server.js) 将工具作为 MCP tools/resources 暴露给 runtime。
+
+当前本地源码中的能力分组：
+
+| 领域 | 主要服务/目录 | 说明 |
+|---|---|---|
+| 日记、提醒、system wake | `diary-service.js`、`reminder-service.js`、`system-message-service.js` | 本地持久化与主动触发入口 |
+| 时间线 | `timeline-service.js`、`integrations/timeline/` | 调用独立 `timeline-for-agent`，支持读取、写入、构建、serve、dev、截图 |
+| 日历、待办、纪念日 | `services/life-calendar/` | 上海时区的日历/节日/假日/待办/纪念日与每日背景 |
+| 纪念物 | `services/mementos/` | 纪念物、礼物、明信片、旅行卡及渲染 |
+| 欲望与 libido | `services/desire-service.js`、`services/desire/` | 本地状态、触发、念头生命周期与观察面板 |
+| 水煎 | `shuijian-service.js` | 当前本地工作树中的开关和 system-turn 连续性支持 |
+| 星露谷陪伴 | `stardew-companion-service.js`、`app/stardew-companion-poller.js` | 可选本地 NagiBridge 感知、三秒心跳、现有日常主线程 system wake、游戏内说话/表情工具；不是新 channel |
+| 兴趣罐子 | `interest-jar-service.js` | 保存与管理可选兴趣条目；system wake 不再自动抽取，由卫星主动随机抽一张或浏览列表 |
+| 资料篮子 | `material-basket-service.js` | 保存、列出、取用和更新资料，不自动解析或播放 |
+| 哥哥阅读室 | `reading-room-service.js` | 独立阅读游标；不改变苏苏共享共读进度 |
+| 贴纸 | `sticker-service.js` | 标签、选择、发送、保存、更新和删除 |
+| 文件投递 | `channel-file-service.js` | 根据渠道和身份把本地文件发回当前聊天 |
+| 小红书读取 | `xhs-reader.js` | 读取图文/视频元数据与缓存；行为受只读边界约束 |
+| 位置 | `whereabouts-mcp` 外部依赖 | 可选 HTTP ingest、停留与移动摘要；需有效配置后启动 |
+| 视觉 | `vision-context.js`、`scripts/vision.js` | native image 或 caption fallback |
+
+工具的精确名称和 schema 以 [`src/tools/tool-host.js`](../src/tools/tool-host.js) 与 [`src/tools/life-calendar-tool-host.js`](../src/tools/life-calendar-tool-host.js) 为准。不要手抄旧清单后长期假定它仍完整。
+
+## 9. 配置与本地状态
+
+[`src/core/config.js`](../src/core/config.js) 从以下位置读取环境变量：
+
+1. 当前项目目录的 `.env`；
+2. 用户状态目录的 `.cyberboss/.env`；
+3. 进程环境。
+
+默认状态目录是用户目录下的 `.cyberboss`；可以用 `CYBERBOSS_STATE_DIR` 改写。常见状态包括：
+
+- `sessions.json`：binding、workspace、runtime、thread 和模型参数；
+- `accounts/`：渠道账号状态；
+- `sync-buffers/`、Telegram offset/config、QQ/IB 配置；
+- reminder、system-message、deferred-reply、delivery-failure 等队列；
+- `chat-memory/`、`promises/`；
+- desire、interest jar、material basket、reading room、mementos、locations；
+- runtime context、贴纸、日记和时间线。
+
+这些是运行状态，不应提交到仓库。不要把 `.env`、`.mcp.json` 或状态文件里的 token/key 复制进文档、测试或日志。
+
+## 10. 启动与观察入口
+
+人类终端入口以 [`package.json`](../package.json) 和 [`src/core/command-registry.js`](../src/core/command-registry.js) 为准：
+
+```powershell
+npm run shared:start
+npm run shared:open
+npm run shared:status
+npm run doctor
+npm run login
+npm run accounts
+```
+
+- `shared:start`：Codex 模式下确保共享 app-server 后启动 Cyberboss bridge；Claude Code 模式走对应 runtime。
+- `shared:open`：打开当前 binding/workspace 对应的共享线程，不是“最新的任意线程”。
+- `shared:status`：检查 PID 文件与 Codex `readyz`；PID 存在不等于服务完整健康。
+- `doctor`：打印当前配置边界、渠道、runtime 与已知线程状态。
+
+不要未经检查同时启动多个 bridge。代码或测试完成也不表示当前运行进程已经重载。
+
+## 11. 目录地图
+
+| 路径 | 角色 |
+|---|---|
+| `bin/cyberboss.js` | CLI 极薄入口 |
+| `src/index.js` | 加载 env、bootstrap 状态文件、解析顶层命令 |
+| `src/core/` | 主编排、队列、turn gate、命令、投递、配置和线程状态 |
+| `src/adapters/channel/` | 微信、Telegram、QQ、IB 的协议适配 |
+| `src/adapters/runtime/` | Codex 与 Claude Code runtime 适配 |
+| `src/app/` | check-in、跨日等应用级调度器 |
+| `src/services/` | 生活能力与本地业务状态 |
+| `src/integrations/` | 外部独立能力的薄集成层 |
+| `src/tools/` | Project Tool Host 与 MCP stdio server |
+| `scripts/` | shared 启动/打开/状态、媒体规范化等运维脚本 |
+| `templates/` | 初始说明、贴纸、视觉与运行模板 |
+| `test/` | Node test 覆盖的单元/集成行为 |
+| `docs/` | 内部说明、计划、事故记录与专题文档 |
+
+仓库根部还有若干相对独立的项目或原型：
+
+| 路径 | 边界 |
+|---|---|
+| `NagiBridge-main/` | 星露谷 SMAPI/HTTP 控制桥；不是当前 `src/` 主循环的一部分 |
+| `read-along/` | 共读应用；Cyberboss 的 reading-room 只复用其书籍数据，不应改动共享阅读进度 |
+| `movie-buddy 4/` | 观影/共读相关原型，不等于当前主线已上线能力 |
+| `prototypes/` | Demo 与可观察链路，不能当生产实现 |
+| `prototypes/amnesia-ward/` | 本地失忆 play 原型；人格锚与真实记忆库留在私有状态目录，尚未连接模型线程 |
+| `stmem_core/` | Stone Memory 开发副本，和实际运行副本/数据库分开判断 |
+| `cove-sensory-mcp/` | 感知/音频相关独立组件 |
+| `voice-call/`、`wechat/`、`vibe_system/` | 历史或独立实验，进入前先读各自说明并核对当前状态 |
+
+## 12. 测试与验证边界
+
+基础语法检查：
+
+```powershell
+npm run check
+```
+
+针对性测试示例：
+
+```powershell
+node --test test/stream-delivery.test.js
+node --test test/turn-gate-store.test.js
+node --test test/ib-channel.test.js
+```
+
+验证时遵循：
+
+- 优先跑与改动直接相关的测试，再决定是否扩大范围；
+- `npm run check` 是语法检查，不是完整运行验收；
+- channel 单测通过不代表真实账号、网络、Docker 或手机端可用；
+- runtime 单测通过不代表共享 app-server 当前在线；
+- UI/设备/游戏功能必须另做实际设备或双实例验收；
+- Windows 下进程、PID、端口和 HTTP endpoint 要交叉检查。
+
+## 13. 按任务选择阅读入口
+
+不要从头遍历仓库。先读本页，再按任务进入：
+
+| 任务 | 最小阅读入口 |
+|---|---|
+| 消息收发、媒体、typing | 对应渠道的 `src/adapters/channel/` 子目录、`src/core/app.js`、相关 channel 测试 |
+| 回复串线、分片、system action | `stream-delivery.js`、`channel-router.js`、相关 delivery 测试 |
+| thread/binding/模型/审批 | 对应 runtime adapter、`session-store.js`、`thread-state-store.js`、approval 测试 |
+| 主动消息/check-in/提醒 | `system-message-*`、`system-checkin-poller.js`、reminder/promise 服务与测试 |
+| Chat Memory | `src/services/chat-memory/`、[`chat-memory-system-implementation-2026-06-16.md`](chat-memory-system-implementation-2026-06-16.md) |
+| IB | `src/adapters/channel/ib/`、[`ib-mobile-bridge.md`](ib-mobile-bridge.md)、`test/ib-channel.test.js` |
+| QQ/NapCat | `src/adapters/channel/qq/`、[`qq-napcat-local-docker-implementation-plan-2026-08-13.md`](qq-napcat-local-docker-implementation-plan-2026-08-13.md) |
+| Telegram 媒体/增量发送 | `src/adapters/channel/telegram/` 与对应 Telegram 专题文档/测试 |
+| 日历、待办、纪念日 | `src/services/life-calendar/`、[`life-calendar-implementation-plan.md`](life-calendar-implementation-plan.md) |
+| 纪念物 | `src/services/mementos/`、[`memento-system-implementation-plan-2026-08-09.md`](memento-system-implementation-plan-2026-08-09.md) |
+| 欲望/libido/水煎 | 对应 service、system dispatcher、check-in poller、专题计划与测试 |
+| 项目工具 | `create-project-tooling.js`、`tool-host.js`、`mcp-stdio-server.js` |
+| 小红书 | `xhs-reader.js`、[`xhs-reader-implementation-plan-2026-08-31.md`](xhs-reader-implementation-plan-2026-08-31.md) |
+| 星露谷 | `NagiBridge-main/AGENTS.md`、`NagiBridge-main/PROJECT.md`、`NagiBridge-main/CompanionFollower.cs`、`NagiBridge-main/CompanionEventStore.cs`、`src/services/stardew-companion-service.js`、`src/app/stardew-companion-poller.js` |
+| Stone Memory | 先确认开发副本、运行副本和数据库，再读 `stmem_core` 自身文档 |
+
+## 14. 现有文档索引
+
+### 对外介绍与使用
+
+- [`README.md`](../README.md)
+- [`README.zh-CN.md`](../README.zh-CN.md)
+- [`README.en.md`](../README.en.md)
+- [`commands.md`](commands.md)：命令设计；部分清单可能落后于 `command-registry.js`。
+- [`architecture.md`](architecture.md)：早期的极简分层说明；本页是当前更完整入口。
+
+### 记忆与上下文
+
+- [`chat-memory-system-implementation-2026-06-16.md`](chat-memory-system-implementation-2026-06-16.md)
+- [`chat-memory-system-code-plan-2026-06-16.md`](chat-memory-system-code-plan-2026-06-16.md)
+- [`chat-memory-deepseek-integration-plan-2026-07-04.md`](chat-memory-deepseek-integration-plan-2026-07-04.md)
+- [`codex-chat-prompt-compression-plan-2026-08-09.md`](codex-chat-prompt-compression-plan-2026-08-09.md)
+
+### 渠道与终端
+
+- [`ib-mobile-bridge.md`](ib-mobile-bridge.md)
+- [`qq-napcat-local-docker-implementation-plan-2026-08-13.md`](qq-napcat-local-docker-implementation-plan-2026-08-13.md)
+- [`telegram-media-delivery-implementation-plan-2026-08-10.md`](telegram-media-delivery-implementation-plan-2026-08-10.md)
+- [`telegram-incremental-reply-delivery-plan-2026-08-30.md`](telegram-incremental-reply-delivery-plan-2026-08-30.md)
+- [`telegram-file-delivery-incident-2026-08-16.md`](telegram-file-delivery-incident-2026-08-16.md)
+- [`termius-tmux-shared-terminal.zh-CN.md`](termius-tmux-shared-terminal.zh-CN.md)
+
+### 生活能力
+
+- [`life-calendar-implementation-plan.md`](life-calendar-implementation-plan.md)
+- [`memento-system-implementation-plan-2026-08-09.md`](memento-system-implementation-plan-2026-08-09.md)
+- [`libido-system-implementation-plan-2026-08-09.md`](libido-system-implementation-plan-2026-08-09.md)
+- [`xhs-reader-implementation-plan-2026-08-31.md`](xhs-reader-implementation-plan-2026-08-31.md)
+- [`stardew-marriage/`](stardew-marriage/)：苏苏 × 阿星婚姻、共同生活与私有惊喜项目记录；当前仍在架构取证阶段
+
+`intern-prep/` 与 `lmc5/` 是专项资料，不作为 Cyberboss 当前实现的权威说明。
+
+## 15. 当前已知边界与下一安全起点
+
+- 当前工作树很脏，且包含重要未跟踪实现；任何修改都必须先看 `git status --short` 并保护无关改动。
+- 本文没有检查当前 bridge、app-server、Stone Memory、IB、QQ、Telegram 或其他外部服务是否在线。
+- IB、兴趣罐子、资料篮子、阅读室、水煎、每日系统背景等能力存在于当前本地工作树，其中若干尚未形成提交；不要用旧提交推断它们不存在，也不要用源码存在推断它们已加载。
+- `docs/commands.md` 和旧专题计划可能落后于当前源码；命令以 `src/core/command-registry.js` 为准，工具以 tool host 为准。
+- 星露谷陪伴当前本地源码已有自动跟随、感知事件、三秒轮询、日常主线程 system wake 和游戏内说话/表情工具；按设计没有 Stardew channel，也不新建或切换线程。跟随、感知、说话和表情已有局部双实例现场验收，睡眠/晨间等边界仍需按版本重新验证；婚姻与共同生活项目见 [`stardew-marriage/`](stardew-marriage/)，尚未实现。
+
+新任务的安全起点：先确认任务属于哪个 channel/runtime/service 或独立子项目，再只读取上表对应入口；涉及运行状态时另做实时检查。
+
+## 16. 维护这份说明
+
+这份文档不会自动更新。出现下列变化时，应在完成并验证代码后同步维护：
+
+- 新增/移除 channel 或 runtime；
+- binding、workspace、thread 或 reply routing 语义改变；
+- system wake、memory 或工具链的主调用路径改变；
+- 新增顶层生活服务或独立子项目；
+- 某项 proposal 变为 implemented，或旧实现被废弃；
+- 启动、验证和恢复入口发生变化。
+
+维护时保留状态边界，不把设计写成已上线，也不要把秘密、私人原文、临时端口或一次性运行结果复制进本文。

@@ -1,0 +1,10 @@
+{
+  "Name": "NagiBridge",
+  "Author": "Nagi",
+  "Version": "1.1.0",
+  "Description": "HTTP bridge and local companion follow/perception support for Stardew Valley.",
+  "UniqueID": "Nagi.NagiBridge",
+  "EntryDll": "NagiBridge.dll",
+  "MinimumApiVersion": "3.0.0",
+  "UpdateKeys": []
+}

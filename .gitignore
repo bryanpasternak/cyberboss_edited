@@ -1,0 +1,46 @@
+node_modules/
+.DS_Store
+.env
+.mcp.json
+.claude/settings.json
+.claude/settings.local.json
+npm-debug.log*
+third_party/
+firmware/
+diary/
+temp/
+report-XeLatex/
+deploy/napcat/data/
+stmem_core
+stmem-notebook-module-20260817
+
+# Local scratch space and generated artifacts
+.tmp/
+.tmp-exports/
+tmp/
+artifacts/
+output/
+inbox/
+
+# Local copies, editor backups, and exported archives
+*.bak
+*.bak-*
+* - Copy*
+*.zip
+
+# Local media inputs/exports
+attachment-*.jpg
+tg-photo-*.jpg
+
+# Standalone sibling checkout (has its own Git history)
+cove-sensory-mcp/
+
+# Local agent/UI state and disposable visual scratch directories
+.codex/
+.projection-backups/
+.tmp-*/
+__pycache__/
+*.pyc
+
+# Generated documentation snapshots; canonical docs remain tracked
+docs/backups/

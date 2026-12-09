@@ -1,0 +1,20 @@
+{
+  "format": "nagibridge-companion-api",
+  "version": 1,
+  "basePath": "/companion",
+  "endpoints": [
+    { "method": "GET", "path": "/companion/state", "role": "any", "purpose": "world and player snapshot" },
+    { "method": "GET", "path": "/companion/events", "role": "any", "purpose": "incremental structured event stream" },
+    { "method": "POST", "path": "/companion/follow", "role": "companion", "purpose": "follow control and status" },
+    { "method": "POST", "path": "/companion/work", "role": "companion", "purpose": "workmate control and status" },
+    { "method": "POST", "path": "/companion/mail", "role": "target", "purpose": "legacy compatible mail queueing" },
+    { "method": "GET", "path": "/companion/mail/status", "role": "target", "purpose": "registered and pending mail status" },
+    { "method": "POST", "path": "/companion/mail/register", "role": "target", "purpose": "runtime mail body registration" },
+    { "method": "GET", "path": "/companion/chests", "role": "target", "purpose": "household chest inventory" },
+    { "method": "POST", "path": "/companion/chests/label", "role": "target", "purpose": "stable household chest label" },
+    { "method": "POST", "path": "/companion/chests/board", "role": "target", "purpose": "household board registration" },
+    { "method": "POST", "path": "/companion/household/organize", "role": "companion", "purpose": "move companion inventory into household storage" },
+    { "method": "POST", "path": "/companion/household/withdraw", "role": "target", "purpose": "withdraw household items to the target player" },
+    { "method": "GET", "path": "/companion/items", "role": "target", "purpose": "household item query" }
+  ]
+}
