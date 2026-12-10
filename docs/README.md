@@ -103,14 +103,36 @@ services/* -> 本地状态 / 外部独立项目 / 当前聊天渠道
 
 **IMPLEMENTED + VERIFIED（本机模拟）**。测试通过应用构造参数注册 A 和 B，再向原有的消息入口送入虚构消息。测试里的 `/backend a` 和 `/backend b` 会在目标线程补齐记录后保存选择。会话按现有身份绑定、来源渠道、聊天窗口和工作目录区分。普通启动继续使用配置里原有的 runtime。
 
-- [`BackendHandoff`](../src/core/backend-handoff.js) 将选中的后端、各配置的原线程 ID、同步进度和交接记录写入测试状态目录下的 `backend-handoff/`。普通文字先写入同一文件的 `inbox`，开始处理时移入 `history`，再恢复线程、补传和发送；故障也保留原文。模拟聊天不另写一份 `chat-memory`，现有 `chat-memory` 仍负责原有路径的采集。
+- [`BackendHandoff`](../src/core/backend-handoff.js) 将选中的后端、各配置的原线程 ID、同步进度和交接记录写入状态目录下的 `backend-handoff/`。普通文字先写入同一文件的 `inbox`；恢复线程、补取已有结果并补传后，再将新输入移入 `history` 并发送，避免旧回复排到新问题后面。故障时原文仍保留在收件记录或历史中。模拟聊天不另写一份 `chat-memory`，现有 `chat-memory` 仍负责原有路径的采集。
 - 新后端主要实现 `openThread`、`resumeThread`、`importHistory` 和 `sendTurn`，通过应用的 `backendAdapters` 按配置 ID 注册。适配器把有序原始事件转换为后端输入，在目标确认接收后完成补传，用事件序号识别重试记录；工具操作完成时通过 `onEvent` 报告输入、输出或错误，聊天回复可以为空。接口传入 `AbortSignal`，真实适配器还需验证如何中止等待及处理已执行的工具。
 - 回复中、待审批时切换提示“稍后再切”；回复中的普通消息先保存，正常结束后自动继续处理。切换进行中收到的新消息或命令只回复“切换中”，不保存、不排队。目标准备成功后才保存新选择，失败保留原选择和原线程。
 - 一次后台操作默认最多等待 120 秒；超时释放会话，拒绝过期操作继续写入交接状态。回复失败或重启时遗留的 `inbox` 会在下一条普通消息到来时继续处理；已经进入历史的失败问题作为上下文补传，不自动重复执行。真实后端的工具取消和执行结果核对尚待接入验证。
 - 补传失败时可以重发切换命令，已有进度保留。原线程无法恢复时，由用户输入 `/backend a new` 或 `/backend b new` 确认另开线程。用 `/backend default` 可回到原有路径，模拟记录保留；默认路径期间的旧聊天和工具历史尚未接入交接。成功通知发送失败不会撤销选择，可以用 `/backend` 查询。
 - 安装仓库依赖后运行 `node --test test/backend-handoff.test.js`，目前有 12 项模拟测试。覆盖 A → B → A、碎碎念和静默日记、临时文件读取与修改、受控命令输出和工具错误的交接，以及正常渠道轮询、忙时与审批拦截、切换期间提示、窗口隔离、重启、失败和超时后的恢复。真实后端、真实工具接入、手机按钮和旧记忆适配留待后续验收。
 
-2026-12-10 修复进展：提交 `87b495e` 审查发现的轮询阻塞、队列未自动继续、切换中消息投向旧后端、恢复失败遗漏新问题四项缺陷，已在本地修复并加入回归测试。当前工作区已通过交接、消息入口和回复缓冲三份测试共 34 项；修复尚未提交或推送，PR 中的旧提交不包含本轮修复。历史结论和验证边界见关联记录。
+2026-12-10 修复进展：提交 `87b495e` 审查发现的轮询阻塞、队列未自动继续、切换中消息投向旧后端、恢复失败遗漏新问题四项缺陷，已在本地提交 `12fd8f8` 修复。该轮三份测试共 34 项通过，修复尚未推送。历史结论和验证边界见关联记录。
+
+### Codex 适配试接入
+
+**IMPLEMENTED + VERIFIED（离线协议测试），真实账号验收待确认。** 新增的 [CodexHandoffAdapter](../src/adapters/backend/codex.js) 复用原有 RPC 客户端，但独立管理交接线程，恢复失败不会自动重建。依据本机 `codex-cli 0.171.0-alpha.13` 生成的协议类型和 [官方 App Server 文档](https://developers.openai.com/codex/app-server/) 核对接口；运行机版本是否支持同样接口仍需实测。
+
+- 默认不启用。确认试用后设置 `CYBERBOSS_HANDOFF_CODEX_ENABLED=1`，才注册 `/backend codex`。沿用现有 `CYBERBOSS_CODEX_COMMAND`、`CYBERBOSS_CODEX_ENDPOINT`、模型和供应商配置，以及该 Codex 的现有登录；没有新增账号登录或多账号隔离逻辑。未手动选择的会话继续原路径。
+- 通过 `thread/inject_items` 把有序的对话和成果作为历史文本补入，不启动模型回合。文本保留原角色、原文、序号和工具结果，并标记为历史。只有确认接收才推进同步进度；确认丢失会明确报错并停止盲目重传，可以选择另开线程。没有悄悄降级成普通提问。
+- 收到的本轮通知和按页读取的原生条目保存在状态目录的 `codex-handoff/`；普通回复、命令输出、文件改动和 MCP 工具结果进入共同交接记录。恢复和切出时补取遗漏的已完成结果，按原生条目标识去重。思考和计划保留在原始记录中，不加入跨后端交接；未知条目保留原始对象并注明尚未转换。
+- `/yes`、`/no` 回应当前 Codex 线程的一次审批；`/stop` 请求中止。支持原生命令、文件改动审批和已有 MCP elicitation 形式，其他交互明确报错并请求中止。选中交接后端后，其他原路径命令暂不转发，避免改到默认线程。
+- 原生文件和命令采用工作目录可写、按需审批、默认禁用命令联网的策略。此适配器暂不自动挂载 CyberBoss 项目 MCP 工具；若 Codex 已配置 MCP，能采集它实际返回的结果。碎碎念与日记的真实工具挂载、发送归属尚未实测，不能把离线 MCP 样例视为已接通正式工具。
+- 默认后台操作超时 120 秒，可设置 `CYBERBOSS_BACKEND_OPERATION_TIMEOUT_MS`。原生 RPC 请求上限 30 秒；超时或 `/stop` 后尝试中止原回合。再次切换前检查原线程是否空闲，中止请求不是工具回滚。补传结果不确定或原线程无法恢复时，明确使用 `/backend codex new` 才替换绑定；原线程和本地记录不会删除。
+
+本机可复验：
+
+```powershell
+node --test test/codex-handoff.test.js test/backend-handoff.test.js test/system-inbound.test.js test/incremental-reply-buffer.test.js test/codex-rpc-client.test.js test/codex-reconnect.test.js test/codex-approval.test.js
+npm run check
+```
+
+目前共 63 项通过。其中 15 项新测试使用真实适配代码及 RPC 序列化，服务端由测试模拟，未登录账号或调用模型。真实验收入口是 [codex-handoff-smoke.js](../scripts/codex-handoff-smoke.js)：不加参数仅显示说明；用户确认后加 `--live` 才使用当前 Codex 的 ChatGPT 登录，创建临时工作目录和新测试线程，检查文件、命令输出及 Codex → 模拟 B → Codex。脚本不启动聊天渠道，不加载 CyberBoss 人设，要求模型只做本机测试；保留测试记录便于核对。
+
+试用回退：能正常读取线程时用 `/backend default`；连接故障无法完成切换时，停止试用实例、关闭 `CYBERBOSS_HANDOFF_CODEX_ENABLED`，按原配置重启。保留 `backend-handoff/` 与 `codex-handoff/`，不迁移或删除旧会话数据。
 
 ## 5. 几个必须分清的核心概念
 

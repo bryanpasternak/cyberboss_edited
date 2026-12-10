@@ -247,6 +247,8 @@ function readConfig() {
     syncBufferDir: path.join(stateDir, "sync-buffers"),
     codexEndpoint: readBoolEnv("CYBERBOSS_CODEX_FORCE_SPAWN") ? "" : readTextEnv("CYBERBOSS_CODEX_ENDPOINT"),
     codexCommand: readTextEnv("CYBERBOSS_CODEX_COMMAND"),
+    handoffCodexEnabled: readBoolEnv("CYBERBOSS_HANDOFF_CODEX_ENABLED"),
+    backendOperationTimeoutMs: readIntEnv("CYBERBOSS_BACKEND_OPERATION_TIMEOUT_MS") || 120_000,
     codexModel: readTextEnv("CYBERBOSS_CODEX_MODEL"),
     codexModelProvider: readTextEnv("CYBERBOSS_CODEX_MODEL_PROVIDER"),
     codexReasoningEffort: readTextEnv("CYBERBOSS_CODEX_REASONING_EFFORT"),

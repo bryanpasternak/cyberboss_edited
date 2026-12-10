@@ -151,6 +151,10 @@ class CyberbossApp {
     this.projectServices.chatMemory = this.chatMemory.memory;
     this.projectServices.promiseMemory = this.chatMemory.promises;
     this.turnGateStore = new TurnGateStore();
+    if (!backendAdapters && config.handoffCodexEnabled) {
+      const { CodexHandoffAdapter } = require("../adapters/backend/codex");
+      backendAdapters = new Map([["codex", new CodexHandoffAdapter(config)]]);
+    }
     this.backendHandoff = backendAdapters?.size
       ? new BackendHandoff({ stateDir: config.stateDir, adapters: backendAdapters })
       : null;
@@ -308,6 +312,7 @@ class CyberbossApp {
       this.chatMemory.scheduler?.stop?.();
       await this.closeLocationServer();
       await this.closeChannels();
+      await this.closeBackendAdapters();
       await this.runtimeAdapter.close();
     });
 
@@ -326,6 +331,7 @@ class CyberbossApp {
       this.chatMemory.scheduler?.stop?.();
       await this.closeLocationServer();
       await this.closeChannels();
+      await this.closeBackendAdapters();
       await this.runtimeAdapter.close();
     }
   }
@@ -651,6 +657,9 @@ class CyberbossApp {
         await this.handleBackendCommand({ normalized, command, bindingKey, handoffBindingKey, channel: sourceChannel });
         return;
       }
+      if (this.backendHandoff && await this.handleHandoffControl({
+        normalized, command, handoffBindingKey, workspaceRoot: handoffWorkspace, channel: sourceChannel,
+      })) return;
       await this.dispatchChannelCommand(normalized, command, { channelId: sourceChannelId, channel: sourceChannel });
       return;
     }
@@ -673,7 +682,7 @@ class CyberbossApp {
           await sourceChannel.sendText({
             userId: normalized.senderId,
             contextToken: normalized.contextToken,
-            text: "模拟后端目前只接收文字。",
+            text: "当前后端切换入口只接收文字，请用文字描述需要处理的文件。",
           });
           return;
         }
@@ -699,6 +708,7 @@ class CyberbossApp {
               while (this.backendHandoff.hasPendingInput(handoffBindingKey, workspaceRoot)) {
                 const { events, replyTarget } = await this.backendHandoff.runTurn({
                   bindingKey: handoffBindingKey, workspaceRoot, backendId: selected, signal,
+                  onNotice: text => sourceChannel.sendText({ userId: normalized.senderId, contextToken: normalized.contextToken, text }),
                 });
                 for (const event of events) {
                   signal.throwIfAborted();
@@ -807,18 +817,48 @@ class CyberbossApp {
     await channel.sendText({ userId: normalized.senderId, text, contextToken: normalized.contextToken });
   }
 
+  async handleHandoffControl({ normalized, command, handoffBindingKey, workspaceRoot, channel }) {
+    let text;
+    try {
+      const state = this.backendHandoff.read(this.backendHandoff.storeFor(handoffBindingKey, workspaceRoot));
+      if (!state.selected) return false;
+      const adapter = this.backendHandoff.adapters.get(state.selected);
+      const threadId = state.threads[state.selected]?.id;
+      const operation = this.backendOperations.get(buildScopeKey(handoffBindingKey, workspaceRoot));
+      if (["yes", "no"].includes(command.name) && adapter?.respondApproval) {
+        await adapter.respondApproval({ threadId, command: command.name });
+        text = command.name === "yes" ? "已同意本次操作。" : "已拒绝本次操作。";
+      } else if (command.name === "stop" && (operation || adapter?.stop)) {
+        if (operation) operation.cancel();
+        else await adapter.stop({ threadId });
+        text = "已请求停止本轮；已完成的文件或工具操作不会自动撤销。";
+      } else {
+        text = "当前切换后端支持 /backend、/yes、/no、/stop；其他原路径命令请先 /backend default。";
+      }
+    } catch (error) {
+      text = `后端操作失败：${error.message}`;
+    }
+    await channel.sendText({ userId: normalized.senderId, contextToken: normalized.contextToken, text });
+    return true;
+  }
+
+  async closeBackendAdapters() {
+    for (const operation of this.backendOperations.values()) operation.cancel();
+    for (const adapter of this.backendHandoff?.adapters.values() || []) await adapter.close?.();
+  }
+
   startBackendOperation({ bindingKey, workspaceRoot, kind, normalized, channel, run, successText }) {
     const scopeKey = buildScopeKey(bindingKey, workspaceRoot);
     const controller = new AbortController();
     this.turnGateStore.begin(bindingKey, workspaceRoot);
-    const operation = { kind, promise: null };
+    const operation = { kind, promise: null, cancel: () => controller.abort(new Error("本轮已请求停止。")) };
     this.backendOperations.set(scopeKey, operation);
     let timer;
     const timeout = new Promise((_, reject) => {
+      controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
       timer = setTimeout(() => {
         const error = new Error("后端等待超时，请稍后重试。");
         controller.abort(error);
-        reject(error);
       }, this.config.backendOperationTimeoutMs || 120_000);
     });
     const notify = async (text) => {

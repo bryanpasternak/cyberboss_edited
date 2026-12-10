@@ -53,8 +53,15 @@ class BackendHandoff {
   async select({ bindingKey, workspaceRoot, backendId, replaceThread, signal }) {
     const store = this.storeFor(bindingKey, workspaceRoot);
     const state = this.read(store);
+    const current = state.threads[state.selected];
+    if (current && !(replaceThread && backendId === state.selected)) {
+      const sourceAdapter = this.adapters.get(state.selected);
+      await sourceAdapter?.assertIdle?.({ threadId: current.id, signal });
+      await this.collectNativeHistory({ store, state, adapter: sourceAdapter, thread: current, backendId: state.selected, signal });
+    }
     if (backendId) {
       const { thread } = await this.syncThread({ store, state, backendId, workspaceRoot, replaceThread, signal });
+      thread.syncedThrough = state.history.length;
       state.threads[backendId] = thread;
     }
     state.selected = backendId;
@@ -72,7 +79,7 @@ class BackendHandoff {
         await adapter.resumeThread({ threadId: thread.id, workspaceRoot, signal });
         signal?.throwIfAborted();
       } catch (error) {
-        throw new Error(`无法恢复 ${backendId} 的原线程 ${thread.id}。确认要另开时，请输入 /backend ${backendId} new。`, { cause: error });
+        throw new Error(`无法恢复 ${backendId} 的原线程 ${thread.id}。${error.message} 确认要另开时，请输入 /backend ${backendId} new。`, { cause: error });
       }
     } else {
       const id = await adapter.openThread({ workspaceRoot, signal });
@@ -85,13 +92,15 @@ class BackendHandoff {
       }
     }
 
-    const events = state.history.slice(thread.syncedThrough, through);
+    await this.collectNativeHistory({ store, state, adapter, thread, backendId, signal });
+    const events = state.history.slice(thread.syncedThrough, through)
+      .filter(event => event.sourceThreadId !== thread.id);
     if (events.length) {
       try {
         await adapter.importHistory({ threadId: thread.id, events, workspaceRoot, signal });
         signal?.throwIfAborted();
       } catch (error) {
-        throw new Error(`向 ${backendId} 补传历史失败。请重试。`, { cause: error });
+        throw new Error(`向 ${backendId} 补传历史失败。${error.message}`, { cause: error });
       }
       thread.syncedThrough = through;
       if (!replaceThread) this.saveProgress(store, state, signal);
@@ -99,22 +108,38 @@ class BackendHandoff {
     return { adapter, thread };
   }
 
-  async runTurn({ bindingKey, workspaceRoot, backendId, signal }) {
+  appendEvent(state, event) {
+    if (event.sourceId && state.history.some(record => record.sourceId === event.sourceId)) return null;
+    const record = { createdAt: new Date().toISOString(), ...event, seq: state.history.length + 1 };
+    state.history.push(record);
+    return record;
+  }
+
+  async collectNativeHistory({ store, state, adapter, thread, backendId, signal }) {
+    if (!adapter?.collectHistory) return;
+    await adapter.collectHistory({
+      threadId: thread.id, signal,
+      onEvent: event => {
+        signal?.throwIfAborted();
+        if (this.appendEvent(state, { ...event, threadId: thread.id, backendId })) this.saveProgress(store, state, signal);
+      },
+    });
+  }
+
+  async runTurn({ bindingKey, workspaceRoot, backendId, signal, onNotice }) {
     const store = this.storeFor(bindingKey, workspaceRoot);
     const state = this.read(store);
     signal?.throwIfAborted();
-    const messages = state.inbox || [];
+    // Input is already durable in inbox. Recover old output before appending the
+    // next question, so a delayed native result cannot reorder the dialogue.
+    const { adapter, thread } = await this.syncThread({ store, state, backendId, workspaceRoot, signal });
+    signal?.throwIfAborted();
+    const messages = this.read(store).inbox || [];
     const replyTarget = messages.at(-1)?.replyTarget;
-    const through = state.history.length;
-    const append = (event) => {
-      const record = { ...event, seq: state.history.length + 1, backendId };
-      state.history.push(record);
-      return record;
-    };
+    const append = event => this.appendEvent(state, { ...event, backendId });
     const input = messages.map(({ replyTarget, ...message }) => append(message));
     state.inbox = [];
     store.write([state]);
-    const { adapter, thread } = await this.syncThread({ store, state, backendId, workspaceRoot, through, signal });
 
     const output = [];
     await adapter.sendTurn({
@@ -122,10 +147,14 @@ class BackendHandoff {
       workspaceRoot,
       input,
       signal,
+      onNotice,
       onEvent: (event) => {
         signal?.throwIfAborted();
-        output.push(append({ createdAt: new Date().toISOString(), ...event, threadId: thread.id }));
-        this.saveProgress(store, state, signal);
+        const record = append({ ...event, threadId: thread.id });
+        if (record) {
+          output.push(record);
+          this.saveProgress(store, state, signal);
+        }
       },
     });
     thread.syncedThrough = state.history.length;

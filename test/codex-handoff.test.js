@@ -1,0 +1,350 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const { CodexRpcClient } = require("../src/adapters/runtime/codex/rpc-client");
+const { CodexHandoffAdapter } = require("../src/adapters/backend/codex");
+const { createHarness } = require("./helpers/backend-handoff-harness");
+const { CyberbossApp } = require("../src/core/app");
+
+// The real RPC serializer/parser is used, but no process, network or account is opened.
+class ProtocolServer {
+  constructor() {
+    this.calls = [];
+    this.threads = new Map();
+    this.responses = [];
+    this.counter = 0;
+    this.client = new CodexRpcClient({});
+    this.client.connect = async () => {};
+    this.client.isTransportReady = () => true;
+    this.client.sendRaw = raw => {
+      const message = JSON.parse(raw);
+      if (!message.method) { this.responses.push(message); this.onResponse?.(message); return; }
+      this.calls.push(message);
+      if (message.id == null) return;
+      queueMicrotask(() => {
+        try { this.handle(message); }
+        catch (error) { this.emit({ id: message.id, error: { code: -32602, message: error.message } }); }
+      });
+    };
+  }
+  emit(message) { this.client.handleIncoming(JSON.stringify(message)); }
+  reply(id, result) { this.emit({ id, result }); }
+  handle({ id, method, params: p }) {
+    if (method === "initialize") return this.reply(id, {});
+    if (method === "thread/start") {
+      const thread = { id: `native-${++this.counter}`, status: { type: "idle" }, items: [], turns: [] };
+      this.threads.set(thread.id, thread);
+      return this.reply(id, { thread });
+    }
+    const thread = this.threads.get(p.threadId);
+    if (!thread) throw new Error("missing native thread");
+    if (method === "thread/resume" || method === "thread/read") return this.reply(id, { thread });
+    if (method === "thread/items/list") {
+      const start = Number(p.cursor || 0);
+      const limit = 2; // Deliberately paginate to verify complete ordered harvesting.
+      return this.reply(id, { data: thread.items.slice(start, start + limit),
+        nextCursor: start + limit < thread.items.length ? String(start + limit) : null });
+    }
+    if (method === "thread/turns/list") return this.reply(id, { data: thread.turns.slice(-1).reverse(), nextCursor: null });
+    if (method === "thread/inject_items") {
+      if (this.rejectImport) return this.emit({ id, error: { code: -32601, message: "method unavailable" } });
+      for (const item of p.items) thread.items.push({ turnId: "injected", item: {
+        id: `context-${++this.counter}`, type: "userMessage", content: item.content,
+      } });
+      if (this.loseImportAck) return this.client.failPending(new Error("simulated disconnect after injection"));
+      return this.reply(id, {});
+    }
+    if (method === "turn/interrupt") {
+      const turn = thread.turns.find(turn => turn.id === p.turnId);
+      if (turn) this.finish(thread, turn, "interrupted");
+      return this.reply(id, {});
+    }
+    if (method === "turn/start") {
+      const turn = { id: `turn-${++this.counter}`, status: "inProgress" };
+      thread.turns.push(turn);
+      thread.status = { type: "active", activeFlags: [] };
+      this.emit({ method: "turn/started", params: { threadId: thread.id, turn } });
+      this.reply(id, { turn });
+      const input = p.input.map(item => item.text).join("\n");
+      if (this.onTurn) return this.onTurn(thread, turn, input);
+      const context = JSON.stringify(thread.items);
+      this.item(thread, turn, { type: "agentMessage", text: context.includes("改成周日") || input.includes("改成周日") ? "周日。" : "周六。" });
+      this.finish(thread, turn);
+      return;
+    }
+    throw new Error(`unsupported fixture method ${method}`);
+  }
+  item(thread, turn, item, notify = true) {
+    item = { id: `item-${++this.counter}`, ...item };
+    thread.items.push({ turnId: turn.id, item });
+    if (notify) this.emit({ method: "item/completed", params: { threadId: thread.id, turnId: turn.id, item } });
+    return item;
+  }
+  finish(thread, turn, status = "completed") {
+    turn.status = status;
+    thread.status = { type: "idle" };
+    this.emit({ method: "turn/completed", params: { threadId: thread.id, turn } });
+  }
+}
+
+function harness(t, server = new ProtocolServer(), config) {
+  let codex;
+  const h = createHarness(t, config, ({ config, b }) => {
+    codex = new CodexHandoffAdapter(config, { client: server.client });
+    return new Map([["codex", codex], ["b", b]]);
+  });
+  t.after(() => codex.close());
+  return { ...h, codex, server };
+}
+
+test("Codex protocol → B → Codex restores the native ID and injects changes before the new question", async t => {
+  const h = harness(t);
+  await h.send("/backend codex");
+  const id = h.state().threads.codex.id;
+  await h.send("周六看电影");
+  await h.send("/backend b");
+  assert.equal(h.b.read(h.state().threads.b.id).events[0].text, "周六看电影");
+  await h.send("改成周日");
+  const before = h.server.calls.filter(call => call.method === "turn/start").length;
+  await h.send("/backend codex");
+  assert.equal(h.state().selected, "codex");
+  assert.equal(h.state().threads.codex.id, id);
+  assert.equal(h.server.calls.filter(call => call.method === "thread/start").length, 1);
+  assert.equal(h.server.calls.filter(call => call.method === "turn/start").length, before);
+  const injected = h.server.calls.find(call => call.method === "thread/inject_items");
+  assert.match(injected.params.items[0].content[0].text, /改成周日/);
+  await h.send("最后定在哪天");
+  assert.equal(h.sent.at(-1).text, "周日。");
+  await h.send("再确认一下");
+  assert.equal(h.server.calls.filter(call => call.method === "thread/inject_items").length, 1);
+  assert.equal(h.state().history.filter(event => event.text === "周六。").length, 1);
+  assert.equal(h.server.calls.at(-1).method, "thread/items/list");
+  const nativePath = path.join(h.codex.directory(id), "native.jsonl");
+  assert.ok(fs.readFileSync(nativePath, "utf8").includes("item/completed"));
+});
+
+test("completed commands, diffs, quiet MCP diary and missed notifications are handed off once", async t => {
+  const h = harness(t);
+  h.server.onTurn = (thread, turn) => {
+    h.server.item(thread, turn, { type: "commandExecution", command: "test-only", cwd: h.config.workspaceRoot,
+      status: "completed", aggregatedOutput: "tests passed", exitCode: 0 });
+    h.server.item(thread, turn, { type: "fileChange", status: "completed",
+      changes: [{ path: path.join(h.config.workspaceRoot, "example.txt"), kind: { type: "update" }, diff: "-周六\n+周日" }] });
+    h.server.item(thread, turn, { type: "mcpToolCall", server: "cyberboss_tools", tool: "diary_append",
+      status: "completed", arguments: { text: "今天约了周日" }, result: { content: [{ type: "text", text: "今天约了周日" }] }, error: null }, false);
+    h.server.item(thread, turn, { type: "mcpToolCall", server: "cyberboss_tools", tool: "telegram_inner_monologue_send",
+      status: "completed", arguments: { text: "想吃爆米花" }, result: { structuredContent: { sent: true, text: "想吃爆米花" } }, error: null });
+    h.server.item(thread, turn, { type: "reasoning", content: ["fixture internal text"], summary: [] });
+    h.server.finish(thread, turn);
+  };
+  await h.send("/backend codex");
+  const sentBefore = h.sent.length;
+  await h.send("记录并改文件");
+  assert.equal(h.sent.length, sentBefore);
+  assert.equal(h.state().history.filter(event => event.kind === "tool").length, 4);
+  await h.send("/backend b");
+  const events = h.b.read(h.state().threads.b.id).events;
+  assert.match(events.find(event => event.toolName === "fileChange").output.changes[0].diff, /周日/);
+  assert.equal(events.find(event => event.toolName === "commandExecution").output.text, "tests passed");
+  assert.equal(events.find(event => event.toolName === "cyberboss_tools.diary_append").output.content[0].text, "今天约了周日");
+  assert.ok(!JSON.stringify(events).includes("fixture internal text"));
+  await h.send("/backend codex");
+  assert.equal(h.state().history.filter(event => event.kind === "tool").length, 4);
+});
+
+test("approval commands stay with the selected native thread and switching waits", async t => {
+  const h = harness(t);
+  const requested = Promise.withResolvers();
+  let running;
+  h.server.onTurn = (thread, turn) => {
+    running = { thread, turn };
+    h.server.emit({ id: 0, method: "item/commandExecution/requestApproval",
+      params: { threadId: thread.id, turnId: turn.id, command: "fixture command" } });
+    requested.resolve();
+  };
+  await h.send("/backend codex");
+  const ongoing = h.send("运行命令");
+  await requested.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  await h.send("/backend b");
+  assert.match(h.sent.at(-1).text, /稍后再切/);
+  await h.send("/yes");
+  assert.deepEqual(h.server.responses.at(-1), { id: 0, result: { decision: "accept" } });
+  assert.equal(h.defaultInputs.length, 0);
+  h.server.finish(running.thread, running.turn);
+  await ongoing;
+  await h.send("/backend b");
+  assert.equal(h.state().selected, "b");
+});
+
+test("stop interrupts the original native turn, preserves the question and releases the bridge", async t => {
+  const h = harness(t);
+  const started = Promise.withResolvers();
+  h.server.onTurn = () => started.resolve();
+  await h.send("/backend codex");
+  const ongoing = h.send("长任务");
+  await started.promise;
+  await h.send("/stop");
+  await ongoing;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.app.backendOperations.size, 0);
+  assert.equal(h.state().history[0].text, "长任务");
+  assert.ok(h.server.calls.some(call => call.method === "turn/interrupt"));
+  await h.send("/backend b");
+  assert.equal(h.state().selected, "b");
+});
+
+test("failed or interrupted completion is not treated as successful synchronization", async t => {
+  const h = harness(t);
+  h.server.onTurn = (thread, turn) => h.server.finish(thread, turn, "failed");
+  await h.send("/backend codex");
+  await h.send("不能丢的问题");
+  assert.match(h.sent.at(-1).text, /failed/);
+  assert.equal(h.state().history[0].text, "不能丢的问题");
+  assert.equal(h.state().threads.codex.syncedThrough, 0);
+});
+
+test("lost injection acknowledgement survives restart without blind duplicate injection", async t => {
+  const h = harness(t);
+  await h.send("/backend b");
+  await h.send("改成周日");
+  h.server.loseImportAck = true;
+  await h.send("/backend codex");
+  assert.equal(h.state().selected, "b");
+  assert.equal(h.state().threads.codex.syncedThrough, 0);
+  h.server.loseImportAck = false;
+  const restored = harness(t, h.server, h.config);
+  await restored.send("/backend codex");
+  assert.equal(restored.state().selected, "b");
+  assert.match(restored.sent.at(-1).text, /未能确认/);
+  assert.equal(h.server.calls.filter(call => call.method === "thread/inject_items").length, 1);
+  await restored.send("/backend codex new");
+  assert.equal(restored.state().selected, "codex");
+});
+
+test("missing original thread never silently creates a replacement", async t => {
+  const h = harness(t);
+  await h.send("/backend codex");
+  const id = h.state().threads.codex.id;
+  h.server.threads.delete(id);
+  await h.send("保存这条问题");
+  assert.match(h.sent.at(-1).text, /无法恢复/);
+  assert.equal(h.state().threads.codex.id, id);
+  assert.equal(h.server.calls.filter(call => call.method === "thread/start").length, 1);
+  await h.send("/backend codex new");
+  assert.notEqual(h.state().threads.codex.id, id);
+});
+
+test("RPC abort and disconnect reject pending requests and remove listeners", async () => {
+  const server = new ProtocolServer();
+  server.client.sendRaw = () => {};
+  const controller = new AbortController();
+  const pending = server.client.sendRequest("fixture", {}, { signal: controller.signal });
+  controller.abort(new Error("cancelled fixture"));
+  await assert.rejects(pending, /cancelled fixture/);
+  assert.equal(server.client.pending.size, 0);
+  const disconnected = server.client.sendRequest("fixture", {});
+  server.client.failPending(new Error("disconnected fixture"));
+  await assert.rejects(disconnected, /disconnected fixture/);
+  assert.equal(server.client.pending.size, 0);
+});
+
+test("switching away harvests completed native results missed before a restart", async t => {
+  const h = harness(t);
+  await h.send("/backend codex");
+  await h.send("周六看电影");
+  const thread = h.server.threads.get(h.state().threads.codex.id);
+  h.server.item(thread, thread.turns[0], { type: "mcpToolCall", server: "fixture", tool: "diary",
+    status: "completed", arguments: {}, result: { content: [{ type: "text", text: "断线期间完成的日记" }] }, error: null }, false);
+  const restored = harness(t, h.server, h.config);
+  await restored.send("/backend b");
+  const received = restored.b.read(restored.state().threads.b.id).events;
+  assert.equal(received.find(event => event.toolName === "fixture.diary").output.content[0].text, "断线期间完成的日记");
+  assert.equal(received.filter(event => event.text === "周六。").length, 1);
+});
+
+test("an active native thread prevents switching even if the bridge has no in-memory operation", async t => {
+  const h = harness(t);
+  await h.send("/backend codex");
+  const thread = h.server.threads.get(h.state().threads.codex.id);
+  thread.status = { type: "active", activeFlags: ["waitingOnApproval"] };
+  await h.send("/backend b");
+  assert.equal(h.state().selected, "codex");
+  assert.match(h.sent.at(-1).text, /原线程仍在运行/);
+  assert.equal(h.state().threads.b, undefined);
+});
+
+test("unsupported injection is explicit and preserves the old backend and cursor", async t => {
+  const h = harness(t);
+  await h.send("/backend b");
+  await h.send("周六看电影");
+  h.server.rejectImport = true;
+  await h.send("/backend codex");
+  assert.equal(h.state().selected, "b");
+  assert.equal(h.state().threads.codex.syncedThrough, 0);
+  assert.match(h.sent.at(-1).text, /method unavailable/);
+  h.server.rejectImport = false;
+  await h.send("/backend codex");
+  assert.equal(h.state().selected, "codex");
+});
+
+test("registration is opt-in and constructing the app does not start a Codex client", async t => {
+  const h = harness(t);
+  const disabled = new CyberbossApp({ ...h.config, handoffCodexEnabled: false });
+  assert.equal(disabled.backendHandoff, null);
+  const enabled = new CyberbossApp({ ...h.config, handoffCodexEnabled: true });
+  const adapter = enabled.backendHandoff.adapters.get("codex");
+  assert.ok(adapter instanceof CodexHandoffAdapter);
+  assert.equal(adapter.client.isReady, false);
+  assert.equal(adapter.client.child, null);
+  assert.equal(adapter.client.socket, null);
+  await enabled.closeBackendAdapters();
+});
+
+test("MCP denial is delivered to the original request without approving other tools", async t => {
+  const h = harness(t);
+  const requested = Promise.withResolvers();
+  h.server.onTurn = (thread, turn) => {
+    h.server.onResponse = () => h.server.finish(thread, turn);
+    h.server.emit({ id: "mcp-approval", method: "mcpServer/elicitation/request", params: {
+      threadId: thread.id, turnId: turn.id, message: "fixture tool approval",
+      _meta: { codex_approval_kind: "mcp_tool_call" },
+    } });
+    requested.resolve();
+  };
+  await h.send("/backend codex");
+  const ongoing = h.send("工具测试");
+  await requested.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  await h.send("/no");
+  await ongoing;
+  assert.deepEqual(h.server.responses, [{ id: "mcp-approval", result: { action: "cancel" } }]);
+  assert.equal(h.codex.approvals.size, 0);
+  assert.equal(h.server.client.messageListeners.size, 0);
+});
+
+test("unsupported interactive requests stop with an explicit error instead of hanging", async t => {
+  const h = harness(t);
+  h.server.onTurn = (thread, turn) => {
+    h.server.emit({ id: "question", method: "item/tool/requestUserInput", params: { threadId: thread.id, turnId: turn.id } });
+  };
+  await h.send("/backend codex");
+  await h.send("需要额外交互");
+  assert.match(h.sent.at(-1).text, /暂不支持 Codex 交互/);
+  assert.equal(h.server.responses[0].error.code, -32601);
+  assert.ok(h.server.calls.some(call => call.method === "turn/interrupt"));
+  assert.equal(h.app.backendOperations.size, 0);
+});
+
+test("recovered native reply precedes the next incoming question in the common history", async t => {
+  const h = harness(t);
+  await h.send("/backend codex");
+  await h.send("周六看电影");
+  const thread = h.server.threads.get(h.state().threads.codex.id);
+  h.server.item(thread, thread.turns[0], { type: "agentMessage", text: "补充：已经记录电影安排。" }, false);
+  await h.send("下一条问题");
+  const events = h.state().history;
+  assert.ok(events.findIndex(event => event.text === "补充：已经记录电影安排。") <
+    events.findIndex(event => event.text === "下一条问题"));
+});
