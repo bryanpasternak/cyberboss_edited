@@ -159,3 +159,49 @@ Steward 文档审计扫描 50 份 Markdown，保留了先前已有的 10 项错�
 - 真实运行机 Codex 版本、ChatGPT 登录、模型可用性、原生历史注入持久化和实际工具执行仍需确认后运行验收脚本验证。接通后才考虑 GPT API，而不是同时引入第二种真实后端。
 
 操作与回退步骤见 [README 的 Codex 试接入说明](README.md#codex-适配试接入)。文档为本仓库内的共同记录，无外部镜像。
+
+## 2026-12-10 当前账号真实 Codex 隔离验收
+
+状态：VERIFIED（本机新测试线程与临时目录）。用户明确授权使用这台电脑当前登录的账号和额度，不切换账号。测试没有调用登录、退出或账号切换，没有启动手机渠道、正式机器人或运行机部署。此前 `12fd8f8` 与 `879c355` 已推送至原仓库的 [PR #1](https://github.com/bryanpasternak/cyberboss_edited/pull/1)，目标为 `cc-version`；本节之后的修复尚未提交、推送。
+
+### 实际通过的内容
+
+- 当前登录检测为 ChatGPT。使用官方 npm 包的独立 CLI `0.175.0`，仅安装到仓库忽略目录 `.tmp/codex-standalone/`，没有替换全局 CLI、修改账号或用户配置。
+- 在真实 Codex 中聊“周六看电影”，创建 `movie.txt` 并读取确认正文为“周六”；本地 Node 命令最终输出 `smoke-ok`，退出码为 0。前两次文件操作因原生 shell 的实际目录为 `C:\` 失败，模型随后显式切入测试工作目录完成操作；失败输出也保留，没有把尝试当成文件写入成功。
+- 切换到模拟 B 后，脚本检查 B 实际接收到了命令成果；在 B 改成“周日”。切回 Codex 后，恢复原线程并在提问前注入 B 的对话，真实模型回答“周日”。
+- 关闭客户端并新建适配器/协调层，选择仍为 Codex，线程 ID 不变，再次询问仍回答“周日”；补传确认文件保持不变，没有再次补传。最终共同记录 12 条、收件箱为空、同步序号为 12，包括 3 条命令记录；两个不同回合的“周日”各保留一次。
+- 测试脚本退出码为 0；只读进程检查没有发现本轮遗留的 app-server 或验收脚本。先前已存在的桌面进程没有停止。所有测试文件和新原生线程保留作为本地证据。
+
+### 真实测试纠正了哪些判断
+
+1. 有接口声明不代表接口可用。内置 CLI `0.171.0-alpha.13` 实际拒绝 `thread/items/list`，默认分页历史也无法完整读取。适配器为新线程明确选择 `historyMode: legacy`，在分页接口明确不支持时改用完整回合读取；其他错误照常报告，不当作空历史。停止操作也兼容完整回合读取。
+2. 新建但尚未发消息的 legacy 线程还没有持久化原生文件，立即 resume 会报 `no rollout found`。现在先读已加载状态，仅当需要加载时恢复原 ID；没有自动另开线程。服务明确说明“首条用户消息之前未 materialized”时，将其识别为空历史。
+3. 旧式历史重建的回复 ID 与实时通知 ID 不同，曾造成回复重复入库。现在按同一回合的原文、阶段及出现次数建立回复来源标识；原始 ID 仍留存。新回归测试同时验证去重和真实重复发言不被吞掉。
+4. “没有 CLI”不是此次命令失败的原因：本机有桌面内置 CLI，独立 CLI 在继承桌面环境时也出现 `app runtime provisioning service is unavailable; refusing helper fallback`。在单次测试子进程中移除 `CODEX_WINDOWS_REGISTERED_CORE` 与 `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` 后，独立 CLI 工具执行通过。两项标记是一起移除验证的，未单独判断哪一项起作用；没有取消工作目录沙箱或按需审批。此处理只用于测试子进程，未写入默认适配器或系统环境。
+5. 普通非交互执行时 stdin 提前关闭，曾使工具审批提示遇到 `readline was closed`。真实复验使用交互终端。适配器审批提示也补上 `item/started` 中的操作内容，避免只有“重试？”而看不到对应操作。
+
+### 验证与证据
+
+README 所列七份离线测试共 68 项通过，其中 Codex 交接 20 项；`npm run check`、脚本语法检查和差异格式检查通过。新覆盖包括空线程、旧式完整历史、历史读取失败、旧式停止、审批操作内容和重建 ID 去重。真实测试没有替代这些模拟异常场景的结论。
+
+Steward 审计扫描 50 份 Markdown，仍报告既有的 10 项错误、6 项结构建议，集中于其他旧文档的占位符和断链；没有新增交接文档错误。该审计整体未通过，不与上述代码测试结果混同。
+
+可复验的真实入口如下。环境变量操作仅在新开的测试 PowerShell 进程中执行，关闭该进程即结束；已有桌面应用和其他终端环境不受影响。再次运行会创建新线程并使用当前账号额度。
+
+```powershell
+npm install --prefix .tmp/codex-standalone --no-save --package-lock=false --ignore-scripts @openai/codex@0.175.0
+$env:CYBERBOSS_CODEX_COMMAND = (Resolve-Path '.tmp/codex-standalone/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe').Path
+Remove-Item Env:CODEX_WINDOWS_REGISTERED_CORE -ErrorAction SilentlyContinue
+Remove-Item Env:CODEX_INTERNAL_ORIGINATOR_OVERRIDE -ErrorAction SilentlyContinue
+node scripts/codex-handoff-smoke.js --live
+```
+
+本机仓库依赖在临时目录，实际测试另给当前进程设置了 `NODE_PATH`；正常安装项目依赖的环境不需要这一项。官方 CLI 入口参考：[Codex CLI 文档](https://learn.chatgpt.com/docs/codex/cli)，核对日期 2026-12-10。
+
+成功证据保存在本机临时测试目录：`workspace/movie.txt`、`state/backend-handoff/`、`state/codex-handoff/`，补传确认 `through=8, pending=false`。具体目录和原生测试线程 ID 记在 Git 忽略的 `.tmp/codex-live-evidence.md`，不上传。临时目录可能被系统清理；原始事件只留本地，未纳入 Git，不作为可公开上传日志。较早的失败探测目录也保留，不与成功结果混用。
+
+### 本轮边界与下一步
+
+本机旧式历史读取实际只回传对话，命令成果来自实时通知。本次成果能交接，但这不证明能够补回断线期间所有遗漏的工具细节；普通聊天优先保留、工具历史尽力保存的约定不变。真实日记、碎碎念和手机审批尚未接通；工具取消、审批等待和超时主要仍是离线验证。长历史性能、多账号、第二种真实后端、默认路径历史互通及运行机版本均未在本轮验收。
+
+下一步可以整理本地兼容修复，再单独选择手机渠道的小规模试用。试用前保留状态目录，按 README 开关独立启用；遇到问题停用交接开关并恢复原配置，不删除原聊天或原生线程。仓库根目录用户的未跟踪 `AGENTS.md` 保持原样。

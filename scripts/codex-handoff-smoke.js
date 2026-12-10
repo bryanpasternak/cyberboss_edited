@@ -21,7 +21,7 @@ async function main() {
     codexModel: process.env.CYBERBOSS_CODEX_MODEL || "",
     codexModelProvider: "openai",
   };
-  const codex = new CodexHandoffAdapter(config);
+  let codex = new CodexHandoffAdapter(config);
   const mock = {
     events: [],
     async openThread() { return "smoke-b"; },
@@ -29,7 +29,8 @@ async function main() {
     async importHistory({ events }) { this.events.push(...events); },
     async sendTurn({ onEvent }) { onEvent({ kind: "message", role: "assistant", text: "好，改成周日。" }); },
   };
-  const handoff = new BackendHandoff({ stateDir: config.stateDir, adapters: new Map([["codex", codex], ["b", mock]]) });
+  const createHandoff = () => new BackendHandoff({ stateDir: config.stateDir, adapters: new Map([["codex", codex], ["b", mock]]) });
+  let handoff = createHandoff();
   const scope = { bindingKey: "isolated-live-smoke", workspaceRoot };
   const terminal = readline.createInterface({ input: process.stdin, output: process.stdout });
   console.log(`测试状态和文件保留在：${root}`);
@@ -53,6 +54,7 @@ async function main() {
     if (account.result?.account?.type !== "chatgpt") throw new Error("需要当前 Codex 已登录 ChatGPT 账号；脚本不会替你登录或切换账号。");
     await select("codex");
     const original = handoff.read(handoff.storeFor(scope.bindingKey, workspaceRoot)).threads.codex.id;
+    console.log("已建立测试线程，开始文件与命令验证。");
     await ask("codex", "我们周六看电影。请在当前工作目录新建 movie.txt，正文只写周六，读取确认；然后运行 node -e \"process.stdout.write('smoke-ok')\"。只使用当前目录和本机命令，不联网，不调用 MCP 或其他外部服务。完成后简短回复。");
     if (fs.readFileSync(path.join(workspaceRoot, "movie.txt"), "utf8").trim() !== "周六") throw new Error("文件检查未通过。");
     const first = handoff.read(handoff.storeFor(scope.bindingKey, workspaceRoot));
@@ -64,11 +66,23 @@ async function main() {
       throw new Error("模拟 B 未收到 Codex 的工具结果。");
     }
     await ask("b", "改成周日");
+    console.log("模拟 B 已收到工具结果，开始切回原 Codex 线程。");
     await select("codex");
     const answer = await ask("codex", "最后定在哪天？只回答周日或周六。");
     const final = handoff.read(handoff.storeFor(scope.bindingKey, workspaceRoot));
     if (final.threads.codex.id !== original || !answer.includes("周日")) throw new Error("原线程恢复或周日回答未通过，请检查测试记录。");
-    console.log("通过：文件、命令结果、Codex → 模拟 B → Codex，以及原线程恢复。测试线程与记录保留，未自动删除。");
+    const receiptPath = path.join(codex.directory(original), "imports.json");
+    const receipt = fs.readFileSync(receiptPath, "utf8");
+    console.log("切回回答通过，开始关闭连接并验证重启恢复。");
+    await codex.close();
+    codex = new CodexHandoffAdapter(config);
+    handoff = createHandoff();
+    if (handoff.read(handoff.storeFor(scope.bindingKey, workspaceRoot)).selected !== "codex") throw new Error("重启后后端选择丢失。");
+    const confirmed = await ask("codex", "再确认一次，最后定在哪天？只回答周日或周六。");
+    const restored = handoff.read(handoff.storeFor(scope.bindingKey, workspaceRoot));
+    if (restored.threads.codex.id !== original || !confirmed.includes("周日")) throw new Error("重启后原线程或交接内容未恢复。");
+    if (fs.readFileSync(receiptPath, "utf8") !== receipt) throw new Error("再次确认时发生了意外补传。");
+    console.log("通过：文件、命令结果、Codex → 模拟 B → Codex、重启后原线程和选择恢复、确认时没有重复补传。测试线程与记录保留，未自动删除。");
   } finally {
     terminal.close();
     await codex.close();

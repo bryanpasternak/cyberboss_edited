@@ -39,14 +39,32 @@ class ProtocolServer {
     }
     const thread = this.threads.get(p.threadId);
     if (!thread) throw new Error("missing native thread");
-    if (method === "thread/resume" || method === "thread/read") return this.reply(id, { thread });
+    if (method === "thread/resume") {
+      if (!thread.turns.length && this.legacyOnly) throw new Error(`no rollout found for thread id ${thread.id}`);
+      thread.status = { type: "idle" };
+      return this.reply(id, { thread });
+    }
+    if (method === "thread/read") {
+      if (p.includeTurns && this.legacyOnly && !thread.turns.length) {
+        throw new Error(`thread ${thread.id} is not materialized yet; includeTurns is unavailable before first user message`);
+      }
+      return this.reply(id, { thread: { ...thread, turns: thread.turns.map(turn => ({
+        ...turn, items: thread.items.filter(entry => entry.turnId === turn.id).map((entry, index) =>
+          this.legacyOnly && entry.item.type === "agentMessage" ? { ...entry.item, id: `item-${index + 1}` } : entry.item),
+      })) } });
+    }
     if (method === "thread/items/list") {
+      if (this.historyError) throw new Error(this.historyError);
+      if (this.legacyOnly) throw new Error("thread/items/list is not supported yet");
       const start = Number(p.cursor || 0);
       const limit = 2; // Deliberately paginate to verify complete ordered harvesting.
       return this.reply(id, { data: thread.items.slice(start, start + limit),
         nextCursor: start + limit < thread.items.length ? String(start + limit) : null });
     }
-    if (method === "thread/turns/list") return this.reply(id, { data: thread.turns.slice(-1).reverse(), nextCursor: null });
+    if (method === "thread/turns/list") {
+      if (this.legacyOnly) throw new Error("thread/turns/list is not supported yet");
+      return this.reply(id, { data: thread.turns.slice(-1).reverse(), nextCursor: null });
+    }
     if (method === "thread/inject_items") {
       if (this.rejectImport) return this.emit({ id, error: { code: -32601, message: "method unavailable" } });
       for (const item of p.items) thread.items.push({ turnId: "injected", item: {
@@ -347,4 +365,98 @@ test("recovered native reply precedes the next incoming question in the common h
   const events = h.state().history;
   assert.ok(events.findIndex(event => event.text === "补充：已经记录电影安排。") <
     events.findIndex(event => event.text === "下一条问题"));
+});
+
+test("legacy history supports an unmaterialized new thread, recovery and handoff without duplicates", async t => {
+  const server = new ProtocolServer();
+  server.legacyOnly = true;
+  const h = harness(t, server);
+  await h.send("/backend codex");
+  const id = h.state().threads.codex.id;
+  assert.equal(server.calls.find(call => call.method === "thread/start").params.historyMode, "legacy");
+  await h.send("周六看电影");
+  assert.equal(h.sent.at(-1).text, "周六。");
+  assert.equal(server.calls.filter(call => call.method === "thread/resume").length, 0);
+  const thread = server.threads.get(id);
+  server.item(thread, thread.turns[0], { type: "commandExecution", command: "fixture", status: "completed",
+    aggregatedOutput: "missed result", exitCode: 0 }, false);
+  thread.status = { type: "notLoaded" };
+  const restored = harness(t, server, h.config);
+  await restored.send("/backend b");
+  assert.ok(server.calls.some(call => call.method === "thread/resume"));
+  assert.equal(restored.b.read(restored.state().threads.b.id).events.find(event => event.toolName === "commandExecution").output.text, "missed result");
+  await restored.send("改成周日");
+  await restored.send("/backend codex");
+  await restored.send("最后定在哪天");
+  assert.equal(restored.sent.at(-1).text, "周日。");
+  await restored.send("再确认一下");
+  assert.equal(restored.state().threads.codex.id, id);
+  assert.equal(restored.state().history.filter(event => event.output?.text === "missed result").length, 1);
+  assert.equal(server.calls.filter(call => call.method === "thread/inject_items").length, 1);
+});
+
+test("history errors other than unsupported pagination preserve the selection and show the error", async t => {
+  const h = harness(t);
+  await h.send("/backend b");
+  h.server.historyError = "fixture history read failure";
+  await h.send("/backend codex");
+  assert.equal(h.state().selected, "b");
+  assert.match(h.sent.at(-1).text, /fixture history read failure/);
+  assert.ok(!h.server.calls.some(call => call.method === "thread/read" && call.params.includeTurns));
+});
+
+test("stop finds an active turn through full history when pagination is unavailable", async t => {
+  const server = new ProtocolServer();
+  server.legacyOnly = true;
+  const h = harness(t, server);
+  const started = Promise.withResolvers();
+  server.onTurn = () => started.resolve();
+  await h.send("/backend codex");
+  const ongoing = h.send("长任务");
+  await started.promise;
+  await h.send("/stop");
+  await ongoing;
+  assert.ok(server.calls.some(call => call.method === "turn/interrupt"));
+  assert.equal(h.app.backendOperations.size, 0);
+});
+
+test("approval notice includes the operation from item/started when the request only has a reason", async t => {
+  const h = harness(t);
+  const requested = Promise.withResolvers();
+  h.server.onTurn = (thread, turn) => {
+    h.server.emit({ method: "item/started", params: { threadId: thread.id, turnId: turn.id,
+      item: { type: "commandExecution", id: "approval-item", command: "node fixture.js" } } });
+    h.server.onResponse = () => h.server.finish(thread, turn);
+    h.server.emit({ id: "retry", method: "item/fileChange/requestApproval", params: {
+      threadId: thread.id, turnId: turn.id, itemId: "approval-item", reason: "retry without sandbox?",
+    } });
+    requested.resolve();
+  };
+  await h.send("/backend codex");
+  const ongoing = h.send("工具测试");
+  await requested.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(h.sent.at(-1).text, /node fixture.js/);
+  assert.match(h.sent.at(-1).text, /retry without sandbox/);
+  await h.send("/no");
+  await ongoing;
+});
+
+test("legacy reconstructed message IDs deduplicate live replies while retaining genuine repetitions", async t => {
+  const server = new ProtocolServer();
+  server.legacyOnly = true;
+  const h = harness(t, server);
+  server.onTurn = (thread, turn) => {
+    server.item(thread, turn, { type: "agentMessage", text: "确认。", phase: "commentary" });
+    server.item(thread, turn, { type: "agentMessage", text: "确认。", phase: "commentary" });
+    server.item(thread, turn, { type: "agentMessage", text: "确认。", phase: "final_answer" });
+    server.finish(thread, turn);
+  };
+  await h.send("/backend codex");
+  await h.send("请确认");
+  assert.equal(h.state().history.filter(event => event.role === "assistant").length, 3);
+  const restored = harness(t, server, h.config);
+  await restored.send("/backend b");
+  assert.equal(restored.state().history.filter(event => event.role === "assistant").length, 3);
+  assert.equal(restored.b.read(restored.state().threads.b.id).events.filter(event => event.role === "assistant").length, 3);
 });
