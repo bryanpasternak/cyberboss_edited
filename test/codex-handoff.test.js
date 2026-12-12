@@ -397,6 +397,50 @@ test("new transport explicitly resumes an idle snapshot before first turn; recon
   assert.equal(server.calls.filter(call => call.method === "thread/start").length, 1);
 });
 
+test("real Codex adapter protocol shares native threads across channels and refreshes tool destination per turn", async t => {
+  const openai = new ProtocolServer(), ds = new ProtocolServer();
+  const h = createHarness(t, undefined, ({ config }) => new Map([
+    ["codex", new CodexHandoffAdapter({ ...config, handoffProjectTools: true, codexModelProvider: "openai" }, { id: "codex", client: openai.client })],
+    ["ds", new CodexHandoffAdapter({ ...config, handoffProjectTools: true, codexModelProvider: "deepseek" }, { id: "ds", client: ds.client })],
+  ]));
+  const sent = [];
+  const channels = new Map(["weixin", "telegram", "qq"].map(id => [id, { ...h.channel,
+    async sendText(payload) { sent.push({ channelId: id, ...payload }); },
+  }]));
+  h.app.resolveChannelById = id => channels.get(id);
+  let messageId = 0;
+  async function send(channelId, text) {
+    await h.app.handleIncomingMessageFromChannel(channelId, channels.get(channelId), {
+      ...h.identity, provider: channelId, channelId, chatId: `${channelId}-chat`,
+      text, messageId: String(++messageId), attachments: [], contextToken: `${channelId}-context`,
+    });
+    await Promise.all([...h.app.backendOperations.values()].map(operation => operation.promise));
+  }
+  await send("weixin", "/backend codex");
+  await send("weixin", "周六看电影");
+  const originalId = h.state().threads.codex.id;
+  await send("telegram", "/backend ds");
+  await send("qq", "改成周日");
+  await send("telegram", "最后定在哪天");
+  assert.equal(sent.at(-1).text, "周日。");
+  assert.equal(sent.at(-1).channelId, "telegram");
+  const scopeId = h.app.backendHandoff.scopeId(h.app.backendHandoff.storeFor(h.bindingKey, h.config.workspaceRoot));
+  const adapter = h.app.backendHandoff.adapters.get("ds");
+  const contextFile = adapter.toolParams(scopeId, h.config.workspaceRoot).config["mcp_servers.cyberboss_tools"].env.CYBERBOSS_PROJECT_TOOL_CONTEXT_FILE;
+  const context = Object.values(JSON.parse(fs.readFileSync(contextFile, "utf8")).contextsByWorkspaceRoot)[0];
+  assert.equal(context.channelId, "telegram");
+  assert.equal(context.contextToken, "telegram-context");
+  assert.equal(context.threadId, h.state().threads.ds.id);
+  await send("qq", "/backend codex");
+  await send("weixin", "最后定在哪天");
+  assert.equal(sent.at(-1).text, "周日。");
+  assert.equal(sent.at(-1).channelId, "weixin");
+  assert.equal(h.state().threads.codex.id, originalId);
+  assert.equal(openai.calls.filter(c => c.method === "thread/start").length, 1);
+  assert.equal(ds.calls.filter(c => c.method === "thread/start").length, 1);
+  await h.app.closeBackendAdapters();
+});
+
 test("system wake follows selected backend after restart, honors silent, and waits while busy", async t => {
   const h = harness(t);
   await h.send("/backend codex");

@@ -131,10 +131,10 @@ function createHarness(t, existingConfig, createAdapters) {
 
   const identity = { workspaceId: config.workspaceId, accountId: "fake-account", senderId: "fake-person" };
   const bindingKey = app.runtimeAdapter.getSessionStore().buildBindingKey(identity);
-  const scope = (chatId) => JSON.stringify([bindingKey, "telegram", chatId]);
-  async function receive(text, chatId = "movie-chat") {
+  const scope = (chatId, incomingIdentity = identity) => app.runtimeAdapter.getSessionStore().buildBindingKey(incomingIdentity);
+  async function receive(text, chatId = "movie-chat", incomingIdentity = identity) {
     await app.handleIncomingMessageFromChannel("telegram", channel, {
-      ...identity,
+      ...incomingIdentity,
       provider: "telegram",
       chatId,
       contextToken: `tg:${chatId}`,
@@ -144,15 +144,15 @@ function createHarness(t, existingConfig, createAdapters) {
       attachments: [],
     });
   }
-  async function send(text, chatId = "movie-chat") {
-    const key = `${scope(chatId)}::${config.workspaceRoot}`;
+  async function send(text, chatId = "movie-chat", incomingIdentity = identity) {
+    const key = `${scope(chatId, incomingIdentity)}::${config.workspaceRoot}`;
     const previous = app.backendOperations.get(key);
-    await receive(text, chatId);
+    await receive(text, chatId, incomingIdentity);
     const current = app.backendOperations.get(key);
     if (current && current !== previous) await current.promise;
   }
-  const state = (chatId = "movie-chat") => app.backendHandoff.read(
-    app.backendHandoff.storeFor(scope(chatId), config.workspaceRoot)
+  const state = (chatId = "movie-chat", incomingIdentity = identity) => app.backendHandoff.read(
+    app.backendHandoff.storeFor(scope(chatId, incomingIdentity), config.workspaceRoot)
   );
   return { a, b, app, config, defaultInputs, sent, send, receive, state, bindingKey, channel, identity };
 }

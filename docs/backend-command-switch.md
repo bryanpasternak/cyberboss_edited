@@ -1,6 +1,6 @@
 # Codex / DeepSeek Codex 命令切换
 
-2026-12-12。基于 PR #1 的交接协调器。目标是同一聊天窗口手动切换两个真实 Codex 配置，保存聊天并恢复各自原线程。Stone Memory 多线程适配、TG 按钮、直接 API 后台留待后续。
+2026-12-12。基于 PR #1 的交接协调器。已关联到同一身份、同一工作目录的微信、Telegram、QQ 共用聊天账本和后台选择；在任一端切换两个 Codex 配置，其他端随之切换，保存聊天并恢复各自原线程。每轮回复仍回到该轮来源渠道。Stone Memory 多线程适配、TG 按钮、直接 API 后台留待后续。
 
 ## 使用
 
@@ -17,11 +17,19 @@
 /backend ds new
 ```
 
-`/backend` 显示当前后台、显式配置的模型和忙闲状态。首次进入创建线程；再次切回恢复该后台原线程，先补入它离开期间的聊天、决定和已完成工具结果。`new` 明确替换当前绑定，原线程和共同记录继续保留。
+`/backend` 在微信、TG、QQ 显示相同的当前后台、显式配置的模型和忙闲状态。首次进入创建线程；再次切回恢复该后台原线程，先补入它离开期间所有已关联渠道的聊天、决定和已完成工具结果。`new` 明确替换该共享会话的当前后台线程绑定，其他端也使用新绑定；原线程和共同记录继续保留。
 
 回复或审批中暂不能切换；普通新消息先持久化，回复结束后继续处理。切换中收到消息仅提示“切换中”，按既有约定不保存、不排队。切换失败保留原选择；恢复失败或补传确认丢失时保留绑定并显示错误。确认丢失时不盲目再次注入。
 
 系统唤醒跟随该身份/工作目录最近使用的聊天路由和当前后台，忙时重排，`silent` 不投递到普通聊天；`send_message` 只投递正文。系统输入和普通用户输入分开执行。
+
+### 多渠道共享边界
+
+共享键沿用原有 SessionStore 的 canonical `workspaceId + accountId + senderId` 与工作目录，不再把渠道或外部聊天窗口加入后台选择键。共享不是按显示名或未经绑定的外部账号合并：TG/QQ 先经原有 `/link` 身份映射，未关联账号仍不能控制主会话；不同身份/工作目录保持隔离，IB 等独立 binding 也保持原边界。
+
+一个共享会话只有一条后台操作队列。微信回复中收到 TG、QQ 消息时，按到达次序处理；仅将相邻且回复目标相同的输入合为一轮。每轮持久化来源渠道、收件人和 context token，普通回复、审批提示、错误通知以及 MCP 上下文都随这一轮的来源走。关联身份可从另一端 `/yes`、`/no` 或 `/stop` 控制同一活动线程，命令确认回复到发命令的一端。切换中“提示并忽略输入”的既有规则同时适用于三端。
+
+旧版未部署的分渠道试用记录：根据当前入口、身份映射和已保存路由识别旧账本。只发现一份时复制到共享键，保留其线程 ID、事件序号、同步游标及待处理消息目的地；原文件保持不变。发现多份旧账本，或共享账本之外又发现一份未迁移记录时，显式提示先离线核对合并，停止该次入口处理；不自动覆盖、清空或重编号。未知历史群聊等无法由现有绑定发现的旧记录仍需在升级前盘点，多个版本不应同时写同一状态目录。
 
 ## 凭据和配置
 
@@ -60,7 +68,7 @@ DS 自动生成仅含所选模型的文本能力目录；若需要自备完整�
 - 共同账本、收件箱、各后台同步游标位于 `STATE_DIR/backend-handoff/`；原生事件和补传确认位于 `STATE_DIR/codex-handoff/`。
 - 来源去重同时使用 backend ID 和原生事件 ID，同名原生线程/事件跨后台不会互相吞掉。
 - 第一次选择时，若默认 runtime 是 Codex 且已有绑定，可以接管其原线程，并导入读取到的原生用户消息、回复和工具成果。原线程不可读取时显式报错，仍可用明确的 `new` 创建交接线程。
-- 项目 MCP 工具随每个聊天挂载；工具上下文文件按后台和逻辑聊天分开，含实际工作目录、渠道和收件目标。工具进程每次调用重读上下文，避免重启/换线程后沿用旧目标。日记等服务仍使用共同 Cyberboss 状态目录。
+- 项目 MCP 工具随每个共享聊天挂载；工具上下文文件按后台和共享会话分开，每轮刷新实际工作目录、来源渠道和收件目标。工具进程每次调用重读上下文，避免渠道切换/重启/换线程后沿用旧目标。日记等服务仍使用共同 Cyberboss 状态目录。
 - 新 transport 对已有线程显式 resume/claim；仅本连接创建/认领过的 loaded 线程可省略 resume。保留未发首条消息的空线程特殊情况。此为 Issue #2 的重连竞态回归修复方向。
 
 ## 第一阶段边界
@@ -76,7 +84,7 @@ DS 自动生成仅含所选模型的文本能力目录；若需要自备完整�
 离线协议/应用测试：
 
 ```powershell
-node --test test/codex-backend-profiles.test.js test/codex-handoff.test.js test/backend-handoff.test.js test/codex-rpc-client.test.js test/codex-reconnect.test.js test/codex-approval.test.js test/system-inbound.test.js test/incremental-reply-buffer.test.js test/stream-delivery.test.js test/system-message-dispatcher.test.js test/tool-host.test.js test/command-cli.test.js
+node --test test/codex-backend-profiles.test.js test/codex-handoff.test.js test/backend-handoff.test.js test/backend-multichannel.test.js test/codex-rpc-client.test.js test/codex-reconnect.test.js test/codex-approval.test.js test/system-inbound.test.js test/incremental-reply-buffer.test.js test/stream-delivery.test.js test/system-message-dispatcher.test.js test/tool-host.test.js test/command-cli.test.js
 npm run check
 git diff --check
 ```
@@ -93,6 +101,6 @@ node scripts/codex-backends-smoke.js --live --interactive
 
 2026-12-12 本机 `codex-cli 0.174.0-alpha.17`：真实双后台测试通过，DS 文件修改与读取经逐项审批；双方重启后原线程保持，补传确认未重复。最初默认拒绝审批的尝试没有完成 DS 文件改动，不计为成功。另用假 Key 建立空 DS 线程，真实 MCP 启动为 ready，列出 63 个项目工具，包含日记和碎碎念；该检查没有模型请求或实际渠道发送。
 
-最终相关自动测试 134 项通过（上述命令加 `test/inner-monologue-tool-integration.test.js`、`test/voice-tool-integration.test.js`）。语法及差异检查通过；文档全树审计仍有旧文档/结构问题，详见交接记录。接入配置参考 [DeepSeek Codex 官方说明](https://api-docs.deepseek.com/quick_start/agent_integrations/codex/) 和 [Codex 自定义 provider 文档](https://developers.openai.com/codex/config-advanced#custom-model-providers)，本机实际调用结果为运行验收依据。
+双后台阶段相关自动测试 134 项通过；后续多渠道共享回归结果在交接记录中追加，包含真实微信/TG/QQ 消息归一化、身份映射、应用入口和 Codex RPC 适配代码，模型与出站网络仍为测试替身。它不代表三端手机实测，正式服务保持未部署。语法及差异检查通过；文档全树审计仍有旧文档/结构问题。接入配置参考 [DeepSeek Codex 官方说明](https://api-docs.deepseek.com/quick_start/agent_integrations/codex/) 和 [Codex 自定义 provider 文档](https://developers.openai.com/codex/config-advanced#custom-model-providers)，本机实际调用结果为运行验收依据。
 
 试用异常时先用 `/backend` 查看状态；可切回 `codex` 或显式回退 `default`。需要完全停用时关闭 `CYBERBOSS_HANDOFF_CODEX_ENABLED` 并按原配置重启桥接，保留上述状态目录、原生线程和凭据文件。不要通过删除历史来恢复。

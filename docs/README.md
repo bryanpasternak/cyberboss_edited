@@ -101,7 +101,7 @@ services/* -> 本地状态 / 外部独立项目 / 当前聊天渠道
 
 需求取舍、尚待确认的方案和审查修正持续记录在 [后端切换的需求与协作记录](backend-handoff-record.md)。后续开发先核对该记录中的用户方向与当前证据。
 
-**IMPLEMENTED + VERIFIED（本机模拟）**。测试通过应用构造参数注册 A 和 B，再向原有的消息入口送入虚构消息。测试里的 `/backend a` 和 `/backend b` 会在目标线程补齐记录后保存选择。会话按现有身份绑定、来源渠道、聊天窗口和工作目录区分。普通启动继续使用配置里原有的 runtime。
+**IMPLEMENTED + VERIFIED（本机模拟）**。测试通过应用构造参数注册 A 和 B，再向原有的消息入口送入虚构消息。测试里的 `/backend a` 和 `/backend b` 会在目标线程补齐记录后保存选择。2026-12-12 按用户确认修正为：会话仅按现有 canonical 身份绑定和工作目录区分；微信、TG、QQ 的已关联身份共用后台选择、记录和队列，渠道/聊天窗口仅用于每轮回复归属。不同身份/工作目录继续隔离。普通启动继续使用配置里原有的 runtime。
 
 - [`BackendHandoff`](../src/core/backend-handoff.js) 将选中的后端、各配置的原线程 ID、同步进度和交接记录写入状态目录下的 `backend-handoff/`。普通文字先写入同一文件的 `inbox`；恢复线程、补取已有结果并补传后，再将新输入移入 `history` 并发送，避免旧回复排到新问题后面。故障时原文仍保留在收件记录或历史中。模拟聊天不另写一份 `chat-memory`，现有 `chat-memory` 仍负责原有路径的采集。
 - 新后端主要实现 `openThread`、`resumeThread`、`importHistory` 和 `sendTurn`，通过应用的 `backendAdapters` 按配置 ID 注册。适配器把有序原始事件转换为后端输入，在目标确认接收后完成补传，用事件序号识别重试记录；工具操作完成时通过 `onEvent` 报告输入、输出或错误，聊天回复可以为空。接口传入 `AbortSignal`，真实适配器还需验证如何中止等待及处理已执行的工具。
@@ -114,7 +114,7 @@ services/* -> 本地状态 / 外部独立项目 / 当前聊天渠道
 
 ### Codex 适配试接入
 
-**2026-12-12 更新：** 已在该 PR 基础上加入 `/backend codex` ↔ `/backend ds`、独立 provider/认证环境与 home、系统唤醒跟随路由、项目工具上下文隔离及重连 claim 修复。最新配置、真实双后台验收与边界见 [Codex / DeepSeek 命令切换](backend-command-switch.md)。下面保留 2026-12-10 试接入时的状态；“仅一个后台、未自动挂载项目工具”等限制已由新文档中的明确范围替代。
+**2026-12-12 更新：** 已在该 PR 基础上加入 `/backend codex` ↔ `/backend ds`、独立 provider/认证环境与 home、微信/TG/QQ 共用后台选择和聊天记录、逐轮来源投递、系统唤醒跟随路由、项目工具上下文隔离及重连 claim 修复。最新配置、真实双后台验收与边界见 [Codex / DeepSeek 命令切换](backend-command-switch.md)。下面保留 2026-12-10 试接入时的状态；“仅一个后台、未自动挂载项目工具”等限制已由新文档中的明确范围替代。
 
 **IMPLEMENTED + VERIFIED（离线协议测试及本机真实隔离验收），未部署到运行机。** [CodexHandoffAdapter](../src/adapters/backend/codex.js) 复用原有 RPC 客户端，但独立管理交接线程，恢复失败不会自动重建。2026-12-10 经用户授权使用本机原有 ChatGPT 登录，在独立 CLI `0.175.0` 上验证文件、命令、Codex → 模拟 B → Codex，以及重启后恢复原线程；没有更换账号。桌面内置 `0.171.0-alpha.13` 的接口声明与实际能力存在差异，不能只凭生成类型判断可用。运行机仍需按实际版本验收。
 

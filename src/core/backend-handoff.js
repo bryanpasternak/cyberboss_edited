@@ -22,6 +22,39 @@ class BackendHandoff {
   rememberRoute(bindingKey, workspaceRoot, route) { this.routeStore(bindingKey, workspaceRoot).write([route]); }
   resolveRoute(bindingKey, workspaceRoot) { return this.routeStore(bindingKey, workspaceRoot).read()[0] || null; }
 
+  // Upgrade the pre-release channel-scoped ledger without renumbering events or
+  // losing import receipts. Multiple old ledgers need an explicit offline merge.
+  ensureSharedScope(bindingKey, workspaceRoot, legacyKeys = [], identity = {}) {
+    const route = this.resolveRoute(bindingKey, workspaceRoot);
+    const candidates = [...new Set([...legacyKeys, route?.handoffBindingKey].filter(Boolean))]
+      .filter(key => {
+        try { return key !== bindingKey && JSON.parse(key)?.[0] === bindingKey; } catch { return false; }
+      });
+    const sharedStore = this.storeFor(bindingKey, workspaceRoot);
+    const shared = sharedStore.read()[0];
+    const old = candidates.map(key => ({ key, state: this.storeFor(key, workspaceRoot).read()[0] }))
+      .filter(({ key, state }) => state && !shared?.legacySources?.includes(key)
+        && (state.selected || Object.keys(state.threads || {}).length || state.history?.length || state.inbox?.length));
+    if (old.length > 1 || (shared && old.length)) {
+      throw new Error("发现多份旧版分渠道交接记录，需要先离线核对合并；原记录和当前选择均保留，未自动覆盖或重建线程。");
+    }
+    if (!shared && old.length === 1) {
+      const { key, state } = old[0];
+      const [, channelId, chatId] = JSON.parse(key);
+      sharedStore.write([{ ...state, scopeVersion: 2, legacySources: [key],
+        inbox: (state.inbox || []).map(message => ({ ...message,
+          replyTarget: { ...message.replyTarget, channelId: message.channelId || channelId },
+          toolContext: { bindingKey, accountId: identity.accountId,
+            senderId: message.senderId || identity.senderId,
+            provider: message.provider || channelId, channelId: message.channelId || channelId,
+            externalUserId: chatId, contextToken: message.replyTarget?.contextToken,
+            ...message.toolContext },
+        })),
+      }]);
+    }
+    return bindingKey;
+  }
+
   read(store) {
     return store.read()[0] || { selected: "", threads: {}, history: [] };
   }
@@ -44,7 +77,8 @@ class BackendHandoff {
       text: prepared.originalText ?? prepared.text,
       attachments: prepared.attachments || [],
       createdAt: prepared.receivedAt || new Date().toISOString(),
-      replyTarget: { userId: prepared.senderId, contextToken: prepared.contextToken },
+      replyTarget: { userId: prepared.senderId, contextToken: prepared.contextToken,
+        channelId: prepared.channelId || prepared.provider },
       toolContext: {
         bindingKey: prepared.bindingKey || bindingKey, accountId: prepared.accountId,
         senderId: prepared.senderId, provider: prepared.provider,
@@ -155,21 +189,26 @@ class BackendHandoff {
     });
   }
 
-  async runTurn({ bindingKey, workspaceRoot, backendId, signal, onNotice }) {
+  async runTurn({ bindingKey, workspaceRoot, backendId, signal, onNotice, onTarget = () => {} }) {
     const store = this.storeFor(bindingKey, workspaceRoot);
     const state = this.read(store);
     signal?.throwIfAborted();
+    // Even recovery errors belong to the oldest pending input, not the channel
+    // that happened to start draining this shared queue.
+    if (state.inbox?.length) onTarget(state.inbox[0].replyTarget);
     // Input is already durable in inbox. Recover old output before appending the
     // next question, so a delayed native result cannot reorder the dialogue.
     const { adapter, thread } = await this.syncThread({ store, state, backendId, workspaceRoot, signal });
     signal?.throwIfAborted();
     const pending = this.read(store).inbox || [];
-    // Keep an internal wake and user input in distinct turns even if the user
-    // arrives while a thread is being restored.
+    // Batch only adjacent inputs with the same delivery target and turn kind.
+    // Never mix replies/MCP context for Weixin, Telegram and QQ in one turn.
     const isSystem = pending[0]?.provider === "system";
-    const boundary = pending.findIndex(message => (message.provider === "system") !== isSystem);
+    const targetKey = message => JSON.stringify([message.provider === "system", message.replyTarget]);
+    const boundary = pending.findIndex(message => targetKey(message) !== targetKey(pending[0]));
     const messages = boundary < 0 ? pending : pending.slice(0, boundary);
     const replyTarget = messages.at(-1)?.replyTarget;
+    onTarget(replyTarget);
     const append = event => this.appendEvent(state, { ...event, backendId });
     const toolContext = messages.at(-1)?.toolContext;
     const input = messages.map(({ replyTarget, toolContext, ...message }) => append(message));
@@ -183,10 +222,10 @@ class BackendHandoff {
       scopeId: this.scopeId(store), toolContext,
       input,
       signal,
-      onNotice,
+      onNotice: text => onNotice?.(text, replyTarget),
       onEvent: (event) => {
         signal?.throwIfAborted();
-        const record = append({ ...event, threadId: thread.id });
+        const record = append({ ...event, threadId: thread.id, channelId: replyTarget?.channelId });
         if (record) {
           output.push(record);
           this.saveProgress(store, state, signal);

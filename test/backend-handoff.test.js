@@ -46,7 +46,7 @@ test("A → B → A imports the actual conversation and silent tools, then resum
   assert.equal(h.sent.at(-1).text, "周日。");
 });
 
-test("busy or pending approval blocks switching, chat windows are independent, and state survives restart", async (t) => {
+test("busy or pending approval blocks switching, identities are independent, and state survives restart", async (t) => {
   const h = createHarness(t);
   const { app, config, bindingKey } = h;
   app.runtimeAdapter.getSessionStore().setThreadIdForWorkspace(bindingKey, config.workspaceRoot, "legacy-thread");
@@ -77,9 +77,10 @@ test("busy or pending approval blocks switching, chat windows are independent, a
     assert.equal(h.state().selected, "a");
     await h.send("排队第一句");
     await h.send("排队第二句");
-    await h.send("/backend b", "other-chat");
-    assert.equal(h.state("other-chat").selected, "b");
-    assert.deepEqual(h.state("other-chat").history, []);
+    const otherIdentity = { ...h.identity, senderId: "other-person" };
+    await h.send("/backend b", "other-chat", otherIdentity);
+    assert.equal(h.state("other-chat", otherIdentity).selected, "b");
+    assert.deepEqual(h.state("other-chat", otherIdentity).history, []);
   } finally {
     finishTurn.resolve();
     await ongoing;
