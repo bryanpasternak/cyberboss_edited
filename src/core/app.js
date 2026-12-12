@@ -33,7 +33,7 @@ const {
 } = require("./command-registry");
 const { CheckinConfigStore, parseCheckinRangeMinutes, resolveDefaultCheckinRange } = require("./checkin-config-store");
 const { resolvePreferredSenderId, resolvePreferredWorkspaceRoot } = require("./default-targets");
-const { StreamDelivery } = require("./stream-delivery");
+const { StreamDelivery, resolveSystemReplyDelivery } = require("./stream-delivery");
 const { ReplySelfReviewController, ReplySelfReviewStore } = require("./reply-self-review");
 const { ThreadStateStore } = require("./thread-state-store");
 const { AutoCompactService } = require("./auto-compact-service");
@@ -43,6 +43,7 @@ const { SystemMessageQueueStore } = require("./system-message-queue-store");
 const { SystemMessageDispatcher } = require("./system-message-dispatcher");
 const { TimelineScreenshotQueueStore } = require("./timeline-screenshot-queue-store");
 const { TurnGateStore } = require("./turn-gate-store");
+const { BackendHandoff } = require("./backend-handoff");
 const { ReminderQueueStore } = require("../adapters/channel/weixin/reminder-queue-store");
 const { ChannelRouter } = require("./channel-router");
 const { LastActiveChannelStore } = require("./last-active-channel-store");
@@ -106,7 +107,7 @@ function buildEnabledChannels(config, { identityMapStore }) {
 }
 
 class CyberbossApp {
-  constructor(config) {
+  constructor(config, { backendAdapters = null } = {}) {
     this.config = config;
     this.identityMapStore = new IdentityMapStore({ filePath: config.identityMapFile });
     this.lastActiveChannelStore = new LastActiveChannelStore({ filePath: config.lastActiveChannelFile });
@@ -150,6 +151,16 @@ class CyberbossApp {
     this.projectServices.chatMemory = this.chatMemory.memory;
     this.projectServices.promiseMemory = this.chatMemory.promises;
     this.turnGateStore = new TurnGateStore();
+    if (!backendAdapters && config.handoffCodexEnabled) {
+      const { CodexHandoffAdapter } = require("../adapters/backend/codex");
+      const { createCodexBackendConfigs } = require("../adapters/backend/codex-profiles");
+      backendAdapters = new Map([...createCodexBackendConfigs(config)]
+        .map(([id, backendConfig]) => [id, new CodexHandoffAdapter(backendConfig, { id })]));
+    }
+    this.backendHandoff = backendAdapters?.size
+      ? new BackendHandoff({ stateDir: config.stateDir, adapters: backendAdapters })
+      : null;
+    this.backendOperations = new Map();
     this.pendingInboundByScope = new Map();
     this.pendingImageInboundByScope = new Map();
     this.turnBoundaryScopeKeys = new Set();
@@ -303,6 +314,7 @@ class CyberbossApp {
       this.chatMemory.scheduler?.stop?.();
       await this.closeLocationServer();
       await this.closeChannels();
+      await this.closeBackendAdapters();
       await this.runtimeAdapter.close();
     });
 
@@ -321,6 +333,7 @@ class CyberbossApp {
       this.chatMemory.scheduler?.stop?.();
       await this.closeLocationServer();
       await this.closeChannels();
+      await this.closeBackendAdapters();
       await this.runtimeAdapter.close();
     }
   }
@@ -631,9 +644,88 @@ class CyberbossApp {
     }
 
     const command = parseChannelCommand(normalized.commandText ?? normalized.text);
+    let handoffBindingKey = "";
+    if (this.backendHandoff) {
+      try {
+        handoffBindingKey = this.resolveHandoffScope(bindingKey, this.resolveWorkspaceRoot(bindingKey), normalized, sourceChannelId);
+      } catch (error) {
+        await sourceChannel.sendText({ userId: normalized.senderId, contextToken: normalized.contextToken,
+          text: `读取共享后台会话失败。\n${error.message}` });
+        return;
+      }
+    }
+    const handoffWorkspace = handoffBindingKey ? this.resolveWorkspaceRoot(bindingKey) : "";
+    if (this.backendOperations?.get(buildScopeKey(handoffBindingKey, handoffWorkspace))?.kind === "switch") {
+      await sourceChannel.sendText({
+        userId: normalized.senderId, contextToken: normalized.contextToken, text: "切换中",
+      });
+      return;
+    }
+    if (handoffBindingKey && normalized.provider !== "system") {
+      try {
+        this.backendHandoff.rememberRoute(bindingKey, handoffWorkspace, {
+          handoffBindingKey, channelId: sourceChannelId, chatId: normalized.chatId,
+          senderId: normalized.senderId, contextToken: normalized.contextToken,
+        });
+      } catch (error) {
+        await sourceChannel.sendText({ userId: normalized.senderId, contextToken: normalized.contextToken,
+          text: `保存当前渠道路由失败，请稍后重试。\n${error.message}` });
+        return;
+      }
+    }
     if (allowCommands && command) {
+      if (command.name === "backend" && this.backendHandoff) {
+        await this.handleBackendCommand({ normalized, command, bindingKey, handoffBindingKey, channel: sourceChannel });
+        return;
+      }
+      if (this.backendHandoff && await this.handleHandoffControl({
+        normalized, command, handoffBindingKey, workspaceRoot: handoffWorkspace, channel: sourceChannel,
+      })) return;
       await this.dispatchChannelCommand(normalized, command, { channelId: sourceChannelId, channel: sourceChannel });
       return;
+    }
+
+    if (handoffBindingKey && normalized.provider !== "system") {
+      const workspaceRoot = this.resolveWorkspaceRoot(bindingKey);
+      let selected;
+      try {
+        selected = this.backendHandoff.selected(handoffBindingKey, workspaceRoot);
+      } catch (error) {
+        await sourceChannel.sendText({
+          userId: normalized.senderId,
+          contextToken: normalized.contextToken,
+          text: `读取后端会话状态失败。\n${error.message}`,
+        });
+        return;
+      }
+      if (selected) {
+        if (normalized.attachments?.length) {
+          await sourceChannel.sendText({
+            userId: normalized.senderId,
+            contextToken: normalized.contextToken,
+            text: "当前后端切换入口只接收文字，请用文字描述需要处理的文件。",
+          });
+          return;
+        }
+        try {
+          this.backendHandoff.captureInput({
+            bindingKey: handoffBindingKey,
+            workspaceRoot,
+            prepared: { ...normalized, bindingKey, channelId: sourceChannelId, originalText: normalized.text },
+          });
+        } catch (error) {
+          await sourceChannel.sendText({
+            userId: normalized.senderId, contextToken: normalized.contextToken,
+            text: `保存消息失败，请稍后重发。\n${error.message}`,
+          });
+          return;
+        }
+        const scopeKey = buildScopeKey(handoffBindingKey, workspaceRoot);
+        if (!this.backendOperations.has(scopeKey)) {
+          this.startHandoffReply({ handoffBindingKey, workspaceRoot, selected, normalized, channel: sourceChannel });
+        }
+        return;
+      }
     }
 
     // 关键词触发：扫描用户消息中的亲密/情绪关键词，自动提升对应驱动
@@ -692,6 +784,160 @@ class CyberbossApp {
       await this.capturePreparedUserMessage({ prepared, bindingKey, workspaceRoot, channelId: sourceChannelId });
     }
     await this.routePreparedInbound({ bindingKey, workspaceRoot, prepared });
+  }
+
+  startHandoffReply({ handoffBindingKey, workspaceRoot, selected, normalized, channel }) {
+    this.startBackendOperation({
+      bindingKey: handoffBindingKey, workspaceRoot, kind: "reply", normalized, channel,
+      run: async (signal, operation) => {
+        while (this.backendHandoff.hasPendingInput(handoffBindingKey, workspaceRoot)) {
+          const { events, replyTarget, isSystem } = await this.backendHandoff.runTurn({
+            bindingKey: handoffBindingKey, workspaceRoot, backendId: selected, signal,
+            onTarget: target => { operation.replyTarget = target; },
+            onNotice: (text, target) => this.sendHandoffText(target, text, channel),
+          });
+          const replies = events.filter(event => event.kind === "message" && event.role === "assistant" && event.text);
+          if (isSystem) {
+            const action = resolveSystemReplyDelivery(replies.at(-1)?.text || "");
+            signal.throwIfAborted();
+            if (action.kind === "send_message") await this.sendHandoffText(replyTarget, action.message, channel);
+          } else {
+            for (const event of replies) {
+              signal.throwIfAborted();
+              await this.sendHandoffText(replyTarget, event.text, channel);
+            }
+          }
+        }
+      },
+    });
+  }
+
+  resolveHandoffScope(bindingKey, workspaceRoot, normalized = {}, channelId = "") {
+    const legacyKeys = [JSON.stringify([bindingKey, "weixin", normalized.senderId])];
+    if (channelId) legacyKeys.push(JSON.stringify([bindingKey, channelId, normalized.chatId || normalized.senderId]));
+    for (const linked of this.identityMapStore?.listBindingsForCanonical(normalized.senderId) || []) {
+      legacyKeys.push(JSON.stringify([bindingKey, linked.channel, linked.externalId]));
+    }
+    return this.backendHandoff.ensureSharedScope(bindingKey, workspaceRoot, legacyKeys, normalized);
+  }
+
+  async sendHandoffText(target, text, fallbackChannel) {
+    const destination = target?.channelId ? this.resolveChannelById(target.channelId) : fallbackChannel;
+    if (!destination) throw new Error(`回复来源渠道 ${target?.channelId || "(unknown)"} 不可用；未转投其他渠道。`);
+    const { channelId, ...payload } = target || {};
+    await destination.sendText({ ...payload, text });
+  }
+
+  async handleBackendCommand({ normalized, command, bindingKey, handoffBindingKey, channel }) {
+    const workspaceRoot = this.resolveWorkspaceRoot(bindingKey);
+    const [requested, action, ...extra] = normalizeCommandName(command.args).split(/\s+/);
+    const handoff = this.backendHandoff;
+    const replaceThread = action === "new";
+    const invalid = extra.length || (action && !replaceThread)
+      || (requested === "default" ? action : !handoff.adapters.has(requested));
+    let text;
+    try {
+      if (invalid) {
+        const selected = handoff.selected(handoffBindingKey, workspaceRoot) || "default";
+        const adapter = handoff.adapters.get(selected);
+        const operation = this.backendOperations.get(buildScopeKey(handoffBindingKey, workspaceRoot));
+        text = `当前后端：${selected}${adapter?.config?.codexModel ? `\n模型：${adapter.config.codexModel}` : ""}\n状态：${operation?.kind === "reply" ? "回复中／可能等待审批" : "空闲"}\n用 /backend <${[...handoff.adapters.keys(), "default"].join("|")}> 切换。\n另开线程：/backend 后台名 new\ndefault 为旧路径回退，不参与两后台的历史同步。`;
+      } else if (this.isTurnDispatchBlocked(bindingKey, workspaceRoot)
+          || this.isTurnDispatchBlocked(handoffBindingKey, workspaceRoot)
+          || this.hasPendingInboundMessage(bindingKey, workspaceRoot)
+          || this.hasPendingInboundMessage(handoffBindingKey, workspaceRoot)
+          || this.hasPendingImageInbound(bindingKey, workspaceRoot)) {
+        text = "当前会话正在处理消息或等待审批，请稍后再切。";
+      } else {
+        this.startBackendOperation({
+          bindingKey: handoffBindingKey, workspaceRoot, kind: "switch", normalized, channel,
+          run: async (signal) => {
+            await handoff.select({
+              bindingKey: handoffBindingKey, workspaceRoot,
+              backendId: requested === "default" ? "" : requested, replaceThread, signal,
+              legacyThreadId: this.config.handoffCodexEnabled && requested !== "default" && this.runtimeAdapter.describe().id === "codex"
+                ? this.runtimeAdapter.getSessionStore().getThreadIdForWorkspace(bindingKey, workspaceRoot) : "",
+            });
+          },
+          successText: requested === "default" ? "已回到旧 default 路径；此路径不参与 Codex ↔ DS 历史同步。" : `已切到后端 ${requested}。`,
+        });
+        return;
+      }
+    } catch (error) {
+      text = `切换失败，当前后端仍生效。\n${error.message}`;
+    }
+    await channel.sendText({ userId: normalized.senderId, text, contextToken: normalized.contextToken });
+  }
+
+  async handleHandoffControl({ normalized, command, handoffBindingKey, workspaceRoot, channel }) {
+    let text;
+    try {
+      const state = this.backendHandoff.read(this.backendHandoff.storeFor(handoffBindingKey, workspaceRoot));
+      if (!state.selected) return false;
+      if (command.name === "help") return false;
+      const adapter = this.backendHandoff.adapters.get(state.selected);
+      const threadId = state.threads[state.selected]?.id;
+      const operation = this.backendOperations.get(buildScopeKey(handoffBindingKey, workspaceRoot));
+      if (["yes", "no"].includes(command.name) && adapter?.respondApproval) {
+        await adapter.respondApproval({ threadId, command: command.name });
+        text = command.name === "yes" ? "已同意本次操作。" : "已拒绝本次操作。";
+      } else if (command.name === "stop" && (operation || adapter?.stop)) {
+        if (operation) operation.cancel();
+        else await adapter.stop({ threadId });
+        text = "已请求停止本轮；已完成的文件或工具操作不会自动撤销。";
+      } else {
+        text = "当前切换后端支持 /backend、/yes、/no、/stop；其他原路径命令请先 /backend default。";
+      }
+    } catch (error) {
+      text = `后端操作失败：${error.message}`;
+    }
+    await channel.sendText({ userId: normalized.senderId, contextToken: normalized.contextToken, text });
+    return true;
+  }
+
+  async closeBackendAdapters() {
+    for (const operation of this.backendOperations.values()) operation.cancel();
+    for (const adapter of this.backendHandoff?.adapters.values() || []) await adapter.close?.();
+  }
+
+  startBackendOperation({ bindingKey, workspaceRoot, kind, normalized, channel, run, successText }) {
+    const scopeKey = buildScopeKey(bindingKey, workspaceRoot);
+    const controller = new AbortController();
+    this.turnGateStore.begin(bindingKey, workspaceRoot);
+    const operation = { kind, promise: null,
+      replyTarget: { channelId: normalized.channelId || normalized.provider,
+        userId: normalized.senderId, contextToken: normalized.contextToken },
+      cancel: () => controller.abort(new Error("本轮已请求停止。")) };
+    this.backendOperations.set(scopeKey, operation);
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
+      timer = setTimeout(() => {
+        const error = new Error("后端等待超时，请稍后重试。");
+        controller.abort(error);
+      }, this.config.backendOperationTimeoutMs || 120_000);
+    });
+    const notify = async (text) => {
+      try {
+        await this.sendHandoffText(operation.replyTarget, text, channel);
+      } catch (error) {
+        console.error(`[backend-handoff] notice failed: ${error.message}`);
+      }
+    };
+    operation.promise = Promise.race([
+      Promise.resolve().then(() => run(controller.signal, operation)),
+      timeout,
+    ]).finally(() => {
+      clearTimeout(timer);
+      controller.abort();
+      this.backendOperations.delete(scopeKey);
+      this.turnGateStore.releaseScope(bindingKey, workspaceRoot);
+    }).then(() => successText && notify(successText), async (error) => {
+      const text = kind === "switch"
+        ? `切换失败，保留原后端和原线程。\n${error.message}`
+        : `本轮处理失败，聊天记录已保存。请稍后重试或选择后端。\n${error.message}`;
+      await notify(text);
+    });
   }
 
   isTurnDispatchBlocked(bindingKey, workspaceRoot, { ignoreBoundary = false } = {}) {
@@ -1424,6 +1670,11 @@ class CyberbossApp {
       senderId: prepared.senderId,
     });
     const workspaceRoot = prepared.workspaceRoot || this.resolveWorkspaceRoot(bindingKey);
+    const handoffRoute = this.backendHandoff?.resolveRoute(bindingKey, workspaceRoot);
+    const handoffBindingKey = handoffRoute && this.resolveHandoffScope(bindingKey, workspaceRoot, prepared);
+    const selectedBackend = handoffRoute && this.backendHandoff.selected(handoffBindingKey, workspaceRoot);
+    if (selectedBackend && (this.isTurnDispatchBlocked(handoffBindingKey, workspaceRoot)
+        || this.backendHandoff.hasPendingInput(handoffBindingKey, workspaceRoot))) return false;
     if (this.isTurnDispatchBlocked(bindingKey, workspaceRoot)) {
       return false;
     }
@@ -1436,7 +1687,19 @@ class CyberbossApp {
     if (dailyContextClaim?.text) {
       prepared.text = `${prepared.text}\n\n${dailyContextClaim.text}`.trim();
     }
-    const dispatched = await this.dispatchPreparedTurn({ bindingKey, workspaceRoot, prepared });
+    let dispatched;
+    if (selectedBackend) {
+      const channel = this.resolveChannelById(handoffRoute.channelId);
+      if (!channel) return false;
+      const routed = { ...prepared, bindingKey, channelId: handoffRoute.channelId,
+        chatId: handoffRoute.chatId, contextToken: handoffRoute.contextToken };
+      this.backendHandoff.captureInput({ bindingKey: handoffBindingKey, workspaceRoot, prepared: routed });
+      this.startHandoffReply({ handoffBindingKey, workspaceRoot, selected: selectedBackend,
+        normalized: routed, channel });
+      dispatched = true;
+    } else {
+      dispatched = await this.dispatchPreparedTurn({ bindingKey, workspaceRoot, prepared });
+    }
     if (dispatched && dailyContextClaim) {
       dailyContextService.commit(dailyContextClaim);
     }
@@ -1457,6 +1720,10 @@ class CyberbossApp {
         return;
       }
       switch (command.name) {
+        case "backend":
+          await sourceChannel.sendText({ userId: normalized.senderId, contextToken: normalized.contextToken,
+            text: "后台命令切换尚未启用。请设置 CYBERBOSS_HANDOFF_CODEX_ENABLED=true 并重启桥接。" });
+          return;
         case "bind":
           await this.handleBindCommand(normalized, command);
           return;

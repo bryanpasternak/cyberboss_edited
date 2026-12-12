@@ -68,6 +68,8 @@ class ProjectToolHost {
   }
 
   resolveContext(context = {}) {
+    // MCP is a long-lived process; reload the caller-scoped file for each call.
+    this.runtimeContextStore.load?.();
     const explicitWorkspaceRoot = normalizeText(context.workspaceRoot);
     const explicitRuntimeId = normalizeText(context.runtimeId);
     const active = this.runtimeContextStore.resolveActiveContext({
