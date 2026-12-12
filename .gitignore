@@ -1,6 +1,12 @@
 node_modules/
 .DS_Store
 .env
+# Backend credentials and runtime state (also protected when STATE_DIR is local).
+*.dpapi
+backend-secrets/
+backend-runtimes/
+backend-handoff/
+codex-handoff/
 .mcp.json
 .claude/settings.json
 .claude/settings.local.json

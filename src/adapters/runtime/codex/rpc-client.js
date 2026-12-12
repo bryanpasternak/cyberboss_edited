@@ -13,12 +13,13 @@ const CODEX_CLIENT_INFO = {
 };
 
 class CodexRpcClient {
-  constructor({ endpoint = "", env = process.env, codexCommand = "", extraWritableRoots = [], mcpServerConfig = null }) {
+  constructor({ endpoint = "", env = process.env, codexCommand = "", extraWritableRoots = [], mcpServerConfig = null, configArgs = [] }) {
     this.endpoint = endpoint;
     this.env = env;
     this.codexCommand = codexCommand || resolveDefaultCodexCommand(env);
     this.extraWritableRoots = normalizeWritableRoots(extraWritableRoots);
     this.mcpServerConfig = mcpServerConfig;
+    this.configArgs = configArgs;
     this.mode = endpoint ? "websocket" : "spawn";
     this.socket = null;
     this.child = null;
@@ -53,7 +54,7 @@ class CodexRpcClient {
 
     for (const command of commandCandidates) {
       try {
-        const spawnSpec = buildSpawnSpec(command, this.mcpServerConfig);
+        const spawnSpec = buildSpawnSpec(command, this.mcpServerConfig, this.configArgs);
         child = spawn(spawnSpec.command, spawnSpec.args, {
           env: { ...this.env },
           stdio: ["pipe", "pipe", "pipe"],
@@ -76,6 +77,10 @@ class CodexRpcClient {
     }
 
     this.child = child;
+    this.stdoutBuffer = "";
+    // Drain stderr to prevent a verbose child from blocking on a full pipe.
+    // Provider diagnostics may contain credentials, so do not echo it to chat.
+    child.stderr.resume();
     child.on("error", () => {
       if (this.child !== child) return;
       this.isReady = false;
@@ -339,9 +344,9 @@ function buildCodexCommandCandidates(configuredCommand) {
   return [DEFAULT_CODEX_COMMAND];
 }
 
-function buildSpawnSpec(command, mcpServerConfig = null) {
-  const configArgs = buildCodexConfigArgs(mcpServerConfig);
-  if (IS_WINDOWS) {
+function buildSpawnSpec(command, mcpServerConfig = null, extraConfigArgs = []) {
+  const configArgs = [...buildCodexConfigArgs(mcpServerConfig), ...extraConfigArgs];
+  if (IS_WINDOWS && !/\.exe$/i.test(command)) {
     return {
       command: "cmd.exe",
       args: ["/c", command, ...configArgs, "app-server"],

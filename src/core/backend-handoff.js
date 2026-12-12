@@ -13,6 +13,15 @@ class BackendHandoff {
     return new JsonCollectionStore({ filePath: path.join(this.stateDir, `${key}.json`) });
   }
 
+  scopeId(store) { return path.basename(store.filePath, ".json"); }
+
+  routeStore(bindingKey, workspaceRoot) {
+    return new JsonCollectionStore({ filePath: path.join(this.stateDir, "routes", `${this.scopeId(this.storeFor(bindingKey, workspaceRoot))}.json`) });
+  }
+
+  rememberRoute(bindingKey, workspaceRoot, route) { this.routeStore(bindingKey, workspaceRoot).write([route]); }
+  resolveRoute(bindingKey, workspaceRoot) { return this.routeStore(bindingKey, workspaceRoot).read()[0] || null; }
+
   read(store) {
     return store.read()[0] || { selected: "", threads: {}, history: [] };
   }
@@ -27,7 +36,8 @@ class BackendHandoff {
     state.inbox ||= [];
     state.inbox.push({
       kind: "message",
-      role: "user",
+      role: prepared.provider === "system" ? "system" : "user",
+      provider: prepared.provider,
       senderId: prepared.senderId,
       channelId: prepared.channelId || prepared.provider,
       messageId: prepared.messageId,
@@ -35,6 +45,13 @@ class BackendHandoff {
       attachments: prepared.attachments || [],
       createdAt: prepared.receivedAt || new Date().toISOString(),
       replyTarget: { userId: prepared.senderId, contextToken: prepared.contextToken },
+      toolContext: {
+        bindingKey: prepared.bindingKey || bindingKey, accountId: prepared.accountId,
+        senderId: prepared.senderId, provider: prepared.provider,
+        channelId: prepared.channelId || prepared.provider,
+        externalUserId: prepared.chatId || prepared.externalSenderId || "",
+        contextToken: prepared.contextToken,
+      },
     });
     store.write([state]);
   }
@@ -50,13 +67,25 @@ class BackendHandoff {
     store.write([{ ...state, inbox }]);
   }
 
-  async select({ bindingKey, workspaceRoot, backendId, replaceThread, signal }) {
+  async select({ bindingKey, workspaceRoot, backendId, replaceThread, signal, legacyThreadId = "" }) {
     const store = this.storeFor(bindingKey, workspaceRoot);
     const state = this.read(store);
+    if (legacyThreadId && !state.selected && !state.threads.codex && !replaceThread) {
+      const adapter = this.adapters.get("codex");
+      await adapter.resumeThread({ threadId: legacyThreadId, workspaceRoot, scopeId: this.scopeId(store), signal });
+      await adapter.collectHistory({ threadId: legacyThreadId, signal, includeUserMessages: true,
+        onEvent: event => {
+          signal?.throwIfAborted();
+          if (this.appendEvent(state, { ...event, threadId: legacyThreadId, backendId: "codex" })) this.saveProgress(store, state, signal);
+        },
+      });
+      state.threads.codex = { id: legacyThreadId, syncedThrough: state.history.length };
+      this.saveProgress(store, state, signal);
+    }
     const current = state.threads[state.selected];
     if (current && !(replaceThread && backendId === state.selected)) {
       const sourceAdapter = this.adapters.get(state.selected);
-      await sourceAdapter?.assertIdle?.({ threadId: current.id, signal });
+      await sourceAdapter?.assertIdle?.({ threadId: current.id, workspaceRoot, scopeId: this.scopeId(store), signal });
       await this.collectNativeHistory({ store, state, adapter: sourceAdapter, thread: current, backendId: state.selected, signal });
     }
     if (backendId) {
@@ -76,13 +105,13 @@ class BackendHandoff {
     let thread = state.threads[backendId];
     if (thread && !replaceThread) {
       try {
-        await adapter.resumeThread({ threadId: thread.id, workspaceRoot, signal });
+        await adapter.resumeThread({ threadId: thread.id, workspaceRoot, scopeId: this.scopeId(store), signal });
         signal?.throwIfAborted();
       } catch (error) {
         throw new Error(`无法恢复 ${backendId} 的原线程 ${thread.id}。${error.message} 确认要另开时，请输入 /backend ${backendId} new。`, { cause: error });
       }
     } else {
-      const id = await adapter.openThread({ workspaceRoot, signal });
+      const id = await adapter.openThread({ workspaceRoot, scopeId: this.scopeId(store), signal });
       signal?.throwIfAborted();
       if (!id) throw new Error(`后端 ${backendId} 未返回线程 ID。`);
       thread = { id, syncedThrough: 0 };
@@ -94,7 +123,7 @@ class BackendHandoff {
 
     await this.collectNativeHistory({ store, state, adapter, thread, backendId, signal });
     const events = state.history.slice(thread.syncedThrough, through)
-      .filter(event => event.sourceThreadId !== thread.id);
+      .filter(event => event.backendId !== backendId || event.sourceThreadId !== thread.id);
     if (events.length) {
       try {
         await adapter.importHistory({ threadId: thread.id, events, workspaceRoot, signal });
@@ -109,7 +138,7 @@ class BackendHandoff {
   }
 
   appendEvent(state, event) {
-    if (event.sourceId && state.history.some(record => record.sourceId === event.sourceId)) return null;
+    if (event.sourceId && state.history.some(record => record.backendId === event.backendId && record.sourceId === event.sourceId)) return null;
     const record = { createdAt: new Date().toISOString(), ...event, seq: state.history.length + 1 };
     state.history.push(record);
     return record;
@@ -134,17 +163,24 @@ class BackendHandoff {
     // next question, so a delayed native result cannot reorder the dialogue.
     const { adapter, thread } = await this.syncThread({ store, state, backendId, workspaceRoot, signal });
     signal?.throwIfAborted();
-    const messages = this.read(store).inbox || [];
+    const pending = this.read(store).inbox || [];
+    // Keep an internal wake and user input in distinct turns even if the user
+    // arrives while a thread is being restored.
+    const isSystem = pending[0]?.provider === "system";
+    const boundary = pending.findIndex(message => (message.provider === "system") !== isSystem);
+    const messages = boundary < 0 ? pending : pending.slice(0, boundary);
     const replyTarget = messages.at(-1)?.replyTarget;
     const append = event => this.appendEvent(state, { ...event, backendId });
-    const input = messages.map(({ replyTarget, ...message }) => append(message));
-    state.inbox = [];
+    const toolContext = messages.at(-1)?.toolContext;
+    const input = messages.map(({ replyTarget, toolContext, ...message }) => append(message));
+    state.inbox = pending.slice(messages.length);
     store.write([state]);
 
     const output = [];
     await adapter.sendTurn({
       threadId: thread.id,
       workspaceRoot,
+      scopeId: this.scopeId(store), toolContext,
       input,
       signal,
       onNotice,
@@ -159,7 +195,7 @@ class BackendHandoff {
     });
     thread.syncedThrough = state.history.length;
     this.saveProgress(store, state, signal);
-    return { events: output, replyTarget };
+    return { events: output, replyTarget, isSystem };
   }
 }
 

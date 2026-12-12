@@ -6,6 +6,7 @@ const { CodexRpcClient } = require("../src/adapters/runtime/codex/rpc-client");
 const { CodexHandoffAdapter } = require("../src/adapters/backend/codex");
 const { createHarness } = require("./helpers/backend-handoff-harness");
 const { CyberbossApp } = require("../src/core/app");
+const { SystemMessageDispatcher } = require("../src/core/system-message-dispatcher");
 
 // The real RPC serializer/parser is used, but no process, network or account is opened.
 class ProtocolServer {
@@ -85,6 +86,7 @@ class ProtocolServer {
       this.emit({ method: "turn/started", params: { threadId: thread.id, turn } });
       this.reply(id, { turn });
       const input = p.input.map(item => item.text).join("\n");
+      this.item(thread, turn, { type: "userMessage", content: p.input }, false);
       if (this.onTurn) return this.onTurn(thread, turn, input);
       const context = JSON.stringify(thread.items);
       this.item(thread, turn, { type: "agentMessage", text: context.includes("改成周日") || input.includes("改成周日") ? "周日。" : "周六。" });
@@ -317,7 +319,130 @@ test("registration is opt-in and constructing the app does not start a Codex cli
   assert.equal(adapter.client.isReady, false);
   assert.equal(adapter.client.child, null);
   assert.equal(adapter.client.socket, null);
+  assert.ok(enabled.backendHandoff.adapters.get("ds") instanceof CodexHandoffAdapter);
+  assert.notEqual(adapter.client.env.CODEX_HOME, enabled.backendHandoff.adapters.get("ds").client.env.CODEX_HOME);
   await enabled.closeBackendAdapters();
+});
+
+test("OpenAI profile rejects API-key authentication without changing the previous selection or creating a thread", async t => {
+  const h = harness(t);
+  await h.send("/backend b");
+  h.codex.config = { ...h.codex.config, handoffAuthType: "chatgpt" };
+  const original = h.server.handle.bind(h.server);
+  h.server.handle = message => message.method === "account/read"
+    ? h.server.reply(message.id, { account: { type: "apiKey" } }) : original(message);
+  await h.send("/backend codex");
+  assert.equal(h.state().selected, "b");
+  assert.match(h.sent.at(-1).text, /登录 ChatGPT/);
+  assert.equal(h.server.calls.filter(call => call.method === "thread/start").length, 0);
+  assert.equal(h.server.client.isReady, false);
+});
+
+test("two Codex providers with colliding native IDs keep separate histories, receipts and threads after restart", async t => {
+  const openai = new ProtocolServer(), ds = new ProtocolServer();
+  const make = ({ config }) => new Map([
+    ["codex", new CodexHandoffAdapter({ ...config, codexModel: "openai-fixture", codexModelProvider: "openai" }, { client: openai.client, id: "codex" })],
+    ["ds", new CodexHandoffAdapter({ ...config, codexModel: "ds-fixture", codexModelProvider: "deepseek" }, { client: ds.client, id: "ds" })],
+  ]);
+  const h = createHarness(t, undefined, make);
+  await h.send("/backend codex");
+  const aId = h.state().threads.codex.id;
+  await h.send("周六看电影");
+  await h.send("/backend ds");
+  const bId = h.state().threads.ds.id;
+  assert.equal(aId, bId, "fixture intentionally uses same ID in two independent servers");
+  assert.match(ds.calls.find(call => call.method === "thread/inject_items").params.items[0].content[0].text, /周六看电影/);
+  await h.send("改成周日");
+  await h.send("/backend codex");
+  await h.send("最后定在哪天");
+  assert.equal(h.sent.at(-1).text, "周日。");
+  assert.equal(h.state().history.filter(event => event.role === "assistant").length, 3);
+  assert.equal(h.state().threads.codex.id, aId);
+  assert.equal(h.state().threads.ds.id, bId);
+  for (const [server, provider] of [[openai, "openai"], [ds, "deepseek"]]) {
+    assert.ok(server.calls.filter(call => ["thread/start", "turn/start"].includes(call.method)).every(call => call.params.modelProvider === provider));
+  }
+  const imports = openai.calls.filter(call => call.method === "thread/inject_items").length;
+  await h.app.closeBackendAdapters();
+  const restored = createHarness(t, h.config, make);
+  await restored.send("再确认一次");
+  assert.equal(restored.sent.at(-1).text, "周日。");
+  assert.equal(restored.state().threads.codex.id, aId);
+  assert.equal(openai.calls.filter(call => call.method === "thread/inject_items").length, imports);
+  await restored.send("/backend ds");
+  await restored.send("最后定在哪天");
+  assert.equal(restored.sent.at(-1).text, "周日。");
+  await restored.app.closeBackendAdapters();
+});
+
+test("new transport explicitly resumes an idle snapshot before first turn; reconnect unload race regression", async t => {
+  const server = new ProtocolServer();
+  const h = harness(t, server);
+  await h.send("/backend codex");
+  await h.send("周六看电影");
+  const id = h.state().threads.codex.id;
+  await h.codex.close();
+  let claimed = false;
+  const original = server.handle.bind(server);
+  server.handle = message => {
+    if (message.method === "thread/resume") claimed = true;
+    if (message.method === "turn/start" && !claimed) throw new Error("stale idle snapshot: old connection unloaded thread");
+    original(message);
+  };
+  const restored = harness(t, server, h.config);
+  await restored.send("最后定在哪天");
+  assert.equal(restored.sent.at(-1).text, "周六。");
+  assert.ok(claimed);
+  assert.equal(restored.state().threads.codex.id, id);
+  assert.equal(server.calls.filter(call => call.method === "thread/start").length, 1);
+});
+
+test("system wake follows selected backend after restart, honors silent, and waits while busy", async t => {
+  const h = harness(t);
+  await h.send("/backend codex");
+  await h.send("周六看电影");
+  await h.send("/backend b");
+  const restored = harness(t, h.server, h.config);
+  restored.app.systemMessageDispatcher = new SystemMessageDispatcher({ config: h.config,
+    queueStore: restored.app.systemMessageQueue, accountId: h.identity.accountId });
+  restored.b.reply = async (_, emit) => emit({ kind: "message", role: "assistant", text: '{"action":"send_message","message":"提醒：周六看电影。"}' });
+  const message = { id: "wake-fixture", senderId: h.identity.senderId, text: "check fixture", workspaceRoot: h.config.workspaceRoot };
+  const before = restored.sent.length;
+  assert.equal(await restored.app.dispatchSystemMessage(message), true);
+  await Promise.all([...restored.app.backendOperations.values()].map(operation => operation.promise));
+  assert.equal(restored.sent.at(-1).text, "提醒：周六看电影。");
+  assert.equal(restored.defaultInputs.length, 0);
+  assert.equal(restored.state().history.find(event => event.messageId === "wake-fixture").role, "system");
+  restored.b.reply = async (_, emit) => emit({ kind: "message", role: "assistant", text: '{"action":"silent"}' });
+  await restored.app.dispatchSystemMessage({ ...message, id: "silent-fixture" });
+  await Promise.all([...restored.app.backendOperations.values()].map(operation => operation.promise));
+  assert.equal(restored.sent.length, before + 1);
+  const gate = Promise.withResolvers();
+  restored.b.reply = async () => gate.promise;
+  await restored.receive("正在处理");
+  assert.equal(await restored.app.dispatchSystemMessage({ ...message, id: "busy-wake" }), false);
+  gate.resolve();
+  await Promise.all([...restored.app.backendOperations.values()].map(operation => operation.promise));
+});
+
+test("first selection can adopt existing default Codex thread including its original user messages", async t => {
+  const h = harness(t);
+  const id = await h.codex.openThread({ workspaceRoot: h.config.workspaceRoot });
+  const thread = h.server.threads.get(id);
+  thread.turns.push({ id: "prior-turn", status: "completed" });
+  h.server.item(thread, thread.turns[0], { type: "userMessage", content: [{ type: "text", text: "周六看电影" }] }, false);
+  h.server.item(thread, thread.turns[0], { type: "agentMessage", text: "好，周六。" }, false);
+  h.config.handoffCodexEnabled = true;
+  h.app.runtimeAdapter.getSessionStore().setThreadIdForWorkspace(h.bindingKey, h.config.workspaceRoot, id);
+  await h.send("/backend b");
+  assert.equal(h.state().threads.codex.id, id);
+  assert.equal(h.state().history[0].text, "周六看电影");
+  assert.equal(h.b.read(h.state().threads.b.id).events[0].text, "周六看电影");
+  await h.send("改成周日");
+  await h.send("/backend codex");
+  await h.send("最后定在哪天");
+  assert.equal(h.sent.at(-1).text, "周日。");
+  assert.equal(h.state().threads.codex.id, id);
 });
 
 test("MCP denial is delivered to the original request without approving other tools", async t => {

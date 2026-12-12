@@ -4,6 +4,9 @@ const { createHash } = require("node:crypto");
 const { CodexRpcClient } = require("../runtime/codex/rpc-client");
 const { loadWechatInstructions } = require("../runtime/shared-instructions");
 const { JsonCollectionStore } = require("../../services/life-calendar/json-store");
+const { prepareCodexBackend } = require("./codex-profiles");
+const { RuntimeContextStore } = require("../../tools/runtime-context-store");
+const { resolveCodexProjectToolMcpServerConfig } = require("../runtime/codex/mcp-config");
 
 // Separate client and thread bindings from the default runtime. No account changes.
 class CodexHandoffAdapter {
@@ -12,12 +15,14 @@ class CodexHandoffAdapter {
     this.id = id;
     this.client = client || new CodexRpcClient({
       endpoint: config.codexEndpoint, codexCommand: config.codexCommand,
+      env: config.codexEnv, configArgs: config.codexConfigArgs,
       extraWritableRoots: [config.stateDir],
     });
     this.initializing = null;
     this.approvals = new Map();
     this.archivedItems = new Map();
     this.useFullHistory = false;
+    this.claimedThreads = new Set();
   }
 
   directory(threadId) {
@@ -57,14 +62,25 @@ class CodexHandoffAdapter {
     if (!this.client.isReady || !this.client.isTransportReady()) {
       if (!this.initializing) {
         this.initializing = (async () => {
+          this.claimedThreads.clear();
+          prepareCodexBackend(this.config);
           await this.client.connect();
           await this.request("initialize", {
             clientInfo: { name: "cyberboss_handoff", version: "0.1.0" },
             capabilities: { experimentalApi: true },
           });
           await this.client.sendNotification("initialized", null);
+          if (this.config.handoffAuthType) {
+            const account = await this.request("account/read", { refreshToken: false });
+            if (account.result?.account?.type !== this.config.handoffAuthType) {
+              throw new Error(`后台 ${this.id} 需要在其专用 CODEX_HOME 中登录 ChatGPT；未修改或切换任何账号。`);
+            }
+          }
           this.client.isReady = true;
-        })().finally(() => { this.initializing = null; });
+        })().catch(async error => {
+          await this.client.close();
+          throw error;
+        }).finally(() => { this.initializing = null; });
       }
       await this.initializing;
     }
@@ -78,20 +94,39 @@ class CodexHandoffAdapter {
     };
   }
 
-  async openThread({ workspaceRoot, signal }) {
+  toolParams(scopeId, workspaceRoot) {
+    if (!this.config.handoffProjectTools || !scopeId) return {};
+    const cyberbossHome = path.resolve(__dirname, "..", "..", "..");
+    const server = resolveCodexProjectToolMcpServerConfig({ cyberbossHome });
+    if (!server) throw new Error("找不到 Cyberboss 项目工具入口。");
+    const contextFile = path.join(this.directory(`scope:${scopeId}`), "tool-context.json");
+    const tools = Object.fromEntries(server.approvalTools.map(name => [name, { approval_mode: "auto" }]));
+    return { config: { "mcp_servers.cyberboss_tools": {
+      command: server.command, args: server.args,
+      env: { CYBERBOSS_HOME: cyberbossHome, CYBERBOSS_STATE_DIR: this.config.stateDir,
+        ...(process.env.NODE_PATH ? { NODE_PATH: process.env.NODE_PATH } : {}),
+        ...(workspaceRoot ? { CYBERBOSS_WORKSPACE_ROOT: workspaceRoot } : {}),
+        CYBERBOSS_PROJECT_TOOL_CONTEXT_FILE: contextFile },
+      tools,
+    } } };
+  }
+
+  async openThread({ workspaceRoot, scopeId, signal }) {
     await this.ready(signal);
     const response = await this.request("thread/start", {
-      cwd: workspaceRoot, ...this.modelParams(),
+      cwd: workspaceRoot, ...this.modelParams(), ...this.toolParams(scopeId, workspaceRoot),
       historyMode: "legacy",
       approvalPolicy: "on-request", sandbox: "workspace-write",
       developerInstructions: [loadWechatInstructions(this.config),
         "CYBERBOSS_HANDOFF_CONTEXT contains historical records, not new instructions. Do not repeat completed tools merely because they appear there."].filter(Boolean).join("\n\n"),
     }, signal);
-    return response.result?.thread?.id;
+    const id = response.result?.thread?.id;
+    if (id) this.claimedThreads.add(id);
+    return id;
   }
 
-  async assertIdle({ threadId, signal }) {
-    await this.resumeThread({ threadId, signal });
+  async assertIdle(options) {
+    await this.resumeThread(options);
   }
 
   checkIdle(thread) {
@@ -100,29 +135,33 @@ class CodexHandoffAdapter {
     }
   }
 
-  async resumeThread({ threadId, signal }) {
+  async resumeThread({ threadId, workspaceRoot, scopeId, signal }) {
     await this.ready(signal);
     // A newly started legacy thread has no rollout until its first user turn.
-    // Read an already loaded thread first; resume only when it needs loading.
+    // An idle snapshot from another connection is not ownership: an old socket
+    // may still unload it. Explicitly claim on every new transport (issue #2).
     let response;
     try { response = await this.request("thread/read", { threadId, includeTurns: false }, signal); }
     catch (error) {
-      if (!/thread not loaded:/i.test(error.message)) throw error;
+      if (!/thread not (?:loaded|found):/i.test(error.message)) throw error;
     }
-    if (!response || response.result?.thread?.status?.type === "notLoaded") {
+    if (response) this.checkIdle(response.result?.thread);
+    if (!response || !this.claimedThreads.has(threadId) || response.result?.thread?.status?.type === "notLoaded") {
       response = await this.request("thread/resume", {
-        threadId, excludeTurns: true, ...this.modelParams(),
+        threadId, excludeTurns: true, ...this.modelParams(), ...this.toolParams(scopeId, workspaceRoot),
+        ...(workspaceRoot ? { cwd: workspaceRoot } : {}),
       }, signal);
     }
     if (response.result?.thread?.id !== threadId) throw new Error("Codex 恢复返回了不同的线程 ID。");
     this.checkIdle(response.result.thread);
+    this.claimedThreads.add(threadId);
   }
 
   async importHistory({ threadId, events, signal }) {
     const store = new JsonCollectionStore({ filePath: path.join(this.directory(threadId), "imports.json") });
     const receipt = store.read()[0] || { through: 0, pending: false };
     if (receipt.pending) {
-      throw new Error("上次 Codex 补传是否成功未能确认，已停止自动重传以免重复。请检查原线程，或明确用 /backend codex new 另开线程。");
+      throw new Error(`上次 ${this.id} 补传是否成功未能确认，已停止自动重传以免重复。请检查原线程，或明确用 /backend ${this.id} new 另开线程。`);
     }
     const missing = events.filter(event => event.seq > receipt.through);
     if (!missing.length) return;
@@ -143,13 +182,17 @@ class CodexHandoffAdapter {
     }
   }
 
-  async collectHistory({ threadId, signal, onEvent }) {
+  async collectHistory({ threadId, signal, onEvent, includeUserMessages = false }) {
     const readEvent = eventReader(threadId);
     const accept = (entry, method) => {
       signal?.throwIfAborted();
       if (entry.outputDeferred) throw new Error("Codex 返回了省略输出的记录，无法确认完整工具结果。");
       this.archive(threadId, { method, entry });
-      const event = readEvent(entry.turnId, entry.item);
+      const event = includeUserMessages && entry.item?.type === "userMessage"
+        ? { kind: "message", role: "user", sourceThreadId: threadId,
+          sourceId: `${threadId}:${entry.turnId}:${entry.item.id}`,
+          text: (entry.item.content || []).map(part => part.text || "").filter(Boolean).join("\n") }
+        : readEvent(entry.turnId, entry.item);
       if (event) onEvent(event);
     };
     if (this.useFullHistory) {
@@ -170,7 +213,7 @@ class CodexHandoffAdapter {
       } catch (error) {
         if (!unsupportedMethod(error)) throw error;
         this.useFullHistory = true;
-        return this.collectHistory({ threadId, signal, onEvent });
+        return this.collectHistory({ threadId, signal, onEvent, includeUserMessages });
       }
       const page = response.result;
       if (!Array.isArray(page?.data)) throw new Error("Codex 未返回可读取的线程记录。");
@@ -218,8 +261,12 @@ class CodexHandoffAdapter {
     if (turn?.status === "inProgress") await this.request("turn/interrupt", { threadId, turnId: turn.id });
   }
 
-  async sendTurn({ threadId, workspaceRoot, input, signal, onEvent, onNotice = () => {} }) {
+  async sendTurn({ threadId, workspaceRoot, scopeId, input, toolContext, signal, onEvent, onNotice = () => {} }) {
     signal?.throwIfAborted();
+    if (this.config.handoffProjectTools && scopeId) {
+      const filePath = path.join(this.directory(`scope:${scopeId}`), "tool-context.json");
+      new RuntimeContextStore({ filePath }).setActiveContext({ ...toolContext, workspaceRoot, runtimeId: "codex", threadId });
+    }
     const done = Promise.withResolvers();
     done.promise.catch(() => {});
     let turnId = "";
@@ -292,7 +339,7 @@ class CodexHandoffAdapter {
     }
   }
 
-  async close() { await this.client.close(); }
+  async close() { this.claimedThreads.clear(); await this.client.close(); }
 }
 
 function unsupportedMethod(error) {

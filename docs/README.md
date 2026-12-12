@@ -114,6 +114,8 @@ services/* -> 本地状态 / 外部独立项目 / 当前聊天渠道
 
 ### Codex 适配试接入
 
+**2026-12-12 更新：** 已在该 PR 基础上加入 `/backend codex` ↔ `/backend ds`、独立 provider/认证环境与 home、系统唤醒跟随路由、项目工具上下文隔离及重连 claim 修复。最新配置、真实双后台验收与边界见 [Codex / DeepSeek 命令切换](backend-command-switch.md)。下面保留 2026-12-10 试接入时的状态；“仅一个后台、未自动挂载项目工具”等限制已由新文档中的明确范围替代。
+
 **IMPLEMENTED + VERIFIED（离线协议测试及本机真实隔离验收），未部署到运行机。** [CodexHandoffAdapter](../src/adapters/backend/codex.js) 复用原有 RPC 客户端，但独立管理交接线程，恢复失败不会自动重建。2026-12-10 经用户授权使用本机原有 ChatGPT 登录，在独立 CLI `0.175.0` 上验证文件、命令、Codex → 模拟 B → Codex，以及重启后恢复原线程；没有更换账号。桌面内置 `0.171.0-alpha.13` 的接口声明与实际能力存在差异，不能只凭生成类型判断可用。运行机仍需按实际版本验收。
 
 - 默认不启用。确认试用后设置 `CYBERBOSS_HANDOFF_CODEX_ENABLED=1`，才注册 `/backend codex`。沿用现有 `CYBERBOSS_CODEX_COMMAND`、`CYBERBOSS_CODEX_ENDPOINT`、模型和供应商配置，以及该 Codex 的现有登录；没有新增账号登录或多账号隔离逻辑。未手动选择的会话继续原路径。

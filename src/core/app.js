@@ -33,7 +33,7 @@ const {
 } = require("./command-registry");
 const { CheckinConfigStore, parseCheckinRangeMinutes, resolveDefaultCheckinRange } = require("./checkin-config-store");
 const { resolvePreferredSenderId, resolvePreferredWorkspaceRoot } = require("./default-targets");
-const { StreamDelivery } = require("./stream-delivery");
+const { StreamDelivery, resolveSystemReplyDelivery } = require("./stream-delivery");
 const { ReplySelfReviewController, ReplySelfReviewStore } = require("./reply-self-review");
 const { ThreadStateStore } = require("./thread-state-store");
 const { AutoCompactService } = require("./auto-compact-service");
@@ -153,7 +153,9 @@ class CyberbossApp {
     this.turnGateStore = new TurnGateStore();
     if (!backendAdapters && config.handoffCodexEnabled) {
       const { CodexHandoffAdapter } = require("../adapters/backend/codex");
-      backendAdapters = new Map([["codex", new CodexHandoffAdapter(config)]]);
+      const { createCodexBackendConfigs } = require("../adapters/backend/codex-profiles");
+      backendAdapters = new Map([...createCodexBackendConfigs(config)]
+        .map(([id, backendConfig]) => [id, new CodexHandoffAdapter(backendConfig, { id })]));
     }
     this.backendHandoff = backendAdapters?.size
       ? new BackendHandoff({ stateDir: config.stateDir, adapters: backendAdapters })
@@ -669,6 +671,10 @@ class CyberbossApp {
       let selected;
       try {
         selected = this.backendHandoff.selected(handoffBindingKey, workspaceRoot);
+        this.backendHandoff.rememberRoute(bindingKey, workspaceRoot, {
+          handoffBindingKey, channelId: sourceChannelId, chatId: normalized.chatId,
+          senderId: normalized.senderId, contextToken: normalized.contextToken,
+        });
       } catch (error) {
         await sourceChannel.sendText({
           userId: normalized.senderId,
@@ -690,7 +696,7 @@ class CyberbossApp {
           this.backendHandoff.captureInput({
             bindingKey: handoffBindingKey,
             workspaceRoot,
-            prepared: { ...normalized, channelId: sourceChannelId, originalText: normalized.text },
+            prepared: { ...normalized, bindingKey, channelId: sourceChannelId, originalText: normalized.text },
           });
         } catch (error) {
           await sourceChannel.sendText({
@@ -701,24 +707,7 @@ class CyberbossApp {
         }
         const scopeKey = buildScopeKey(handoffBindingKey, workspaceRoot);
         if (!this.backendOperations.has(scopeKey)) {
-          this.startBackendOperation({
-            bindingKey: handoffBindingKey, workspaceRoot, kind: "reply",
-            normalized, channel: sourceChannel,
-            run: async (signal) => {
-              while (this.backendHandoff.hasPendingInput(handoffBindingKey, workspaceRoot)) {
-                const { events, replyTarget } = await this.backendHandoff.runTurn({
-                  bindingKey: handoffBindingKey, workspaceRoot, backendId: selected, signal,
-                  onNotice: text => sourceChannel.sendText({ userId: normalized.senderId, contextToken: normalized.contextToken, text }),
-                });
-                for (const event of events) {
-                  signal.throwIfAborted();
-                  if (event.kind === "message" && event.role === "assistant" && event.text) {
-                    await sourceChannel.sendText({ ...replyTarget, text: event.text });
-                  }
-                }
-              }
-            },
-          });
+          this.startHandoffReply({ handoffBindingKey, workspaceRoot, selected, normalized, channel: sourceChannel });
         }
         return;
       }
@@ -782,6 +771,30 @@ class CyberbossApp {
     await this.routePreparedInbound({ bindingKey, workspaceRoot, prepared });
   }
 
+  startHandoffReply({ handoffBindingKey, workspaceRoot, selected, normalized, channel }) {
+    this.startBackendOperation({
+      bindingKey: handoffBindingKey, workspaceRoot, kind: "reply", normalized, channel,
+      run: async signal => {
+        while (this.backendHandoff.hasPendingInput(handoffBindingKey, workspaceRoot)) {
+          const { events, replyTarget, isSystem } = await this.backendHandoff.runTurn({
+            bindingKey: handoffBindingKey, workspaceRoot, backendId: selected, signal,
+            onNotice: text => channel.sendText({ userId: normalized.senderId, contextToken: normalized.contextToken, text }),
+          });
+          const replies = events.filter(event => event.kind === "message" && event.role === "assistant" && event.text);
+          if (isSystem) {
+            const action = resolveSystemReplyDelivery(replies.at(-1)?.text || "");
+            if (action.kind === "send_message") await channel.sendText({ ...replyTarget, text: action.message });
+          } else {
+            for (const event of replies) {
+              signal.throwIfAborted();
+              await channel.sendText({ ...replyTarget, text: event.text });
+            }
+          }
+        }
+      },
+    });
+  }
+
   async handleBackendCommand({ normalized, command, bindingKey, handoffBindingKey, channel }) {
     const workspaceRoot = this.resolveWorkspaceRoot(bindingKey);
     const [requested, action, ...extra] = normalizeCommandName(command.args).split(/\s+/);
@@ -793,7 +806,9 @@ class CyberbossApp {
     try {
       if (invalid) {
         const selected = handoff.selected(handoffBindingKey, workspaceRoot) || "default";
-        text = `当前后端：${selected}\n用 /backend <${[...handoff.adapters.keys(), "default"].join("|")}> 切换。`;
+        const adapter = handoff.adapters.get(selected);
+        const operation = this.backendOperations.get(buildScopeKey(handoffBindingKey, workspaceRoot));
+        text = `当前后端：${selected}${adapter?.config?.codexModel ? `\n模型：${adapter.config.codexModel}` : ""}\n状态：${operation?.kind === "reply" ? "回复中／可能等待审批" : "空闲"}\n用 /backend <${[...handoff.adapters.keys(), "default"].join("|")}> 切换。\n另开线程：/backend 后台名 new\ndefault 为旧路径回退，不参与两后台的历史同步。`;
       } else if (this.isTurnDispatchBlocked(bindingKey, workspaceRoot)
           || this.isTurnDispatchBlocked(handoffBindingKey, workspaceRoot)
           || this.hasPendingInboundMessage(bindingKey, workspaceRoot)
@@ -803,11 +818,19 @@ class CyberbossApp {
       } else {
         this.startBackendOperation({
           bindingKey: handoffBindingKey, workspaceRoot, kind: "switch", normalized, channel,
-          run: (signal) => handoff.select({
-            bindingKey: handoffBindingKey, workspaceRoot,
-            backendId: requested === "default" ? "" : requested, replaceThread, signal,
-          }),
-          successText: `已切到后端 ${requested}。`,
+          run: async (signal) => {
+            handoff.rememberRoute(bindingKey, workspaceRoot, {
+              handoffBindingKey, channelId: normalized.provider, chatId: normalized.chatId,
+              senderId: normalized.senderId, contextToken: normalized.contextToken,
+            });
+            await handoff.select({
+              bindingKey: handoffBindingKey, workspaceRoot,
+              backendId: requested === "default" ? "" : requested, replaceThread, signal,
+              legacyThreadId: this.config.handoffCodexEnabled && requested !== "default" && this.runtimeAdapter.describe().id === "codex"
+                ? this.runtimeAdapter.getSessionStore().getThreadIdForWorkspace(bindingKey, workspaceRoot) : "",
+            });
+          },
+          successText: requested === "default" ? "已回到旧 default 路径；此路径不参与 Codex ↔ DS 历史同步。" : `已切到后端 ${requested}。`,
         });
         return;
       }
@@ -822,6 +845,7 @@ class CyberbossApp {
     try {
       const state = this.backendHandoff.read(this.backendHandoff.storeFor(handoffBindingKey, workspaceRoot));
       if (!state.selected) return false;
+      if (command.name === "help") return false;
       const adapter = this.backendHandoff.adapters.get(state.selected);
       const threadId = state.threads[state.selected]?.id;
       const operation = this.backendOperations.get(buildScopeKey(handoffBindingKey, workspaceRoot));
@@ -1614,6 +1638,10 @@ class CyberbossApp {
       senderId: prepared.senderId,
     });
     const workspaceRoot = prepared.workspaceRoot || this.resolveWorkspaceRoot(bindingKey);
+    const handoffRoute = this.backendHandoff?.resolveRoute(bindingKey, workspaceRoot);
+    const selectedBackend = handoffRoute && this.backendHandoff.selected(handoffRoute.handoffBindingKey, workspaceRoot);
+    if (selectedBackend && (this.isTurnDispatchBlocked(handoffRoute.handoffBindingKey, workspaceRoot)
+        || this.backendHandoff.hasPendingInput(handoffRoute.handoffBindingKey, workspaceRoot))) return false;
     if (this.isTurnDispatchBlocked(bindingKey, workspaceRoot)) {
       return false;
     }
@@ -1626,7 +1654,19 @@ class CyberbossApp {
     if (dailyContextClaim?.text) {
       prepared.text = `${prepared.text}\n\n${dailyContextClaim.text}`.trim();
     }
-    const dispatched = await this.dispatchPreparedTurn({ bindingKey, workspaceRoot, prepared });
+    let dispatched;
+    if (selectedBackend) {
+      const channel = this.resolveChannelById(handoffRoute.channelId);
+      if (!channel) return false;
+      const routed = { ...prepared, bindingKey, channelId: handoffRoute.channelId,
+        chatId: handoffRoute.chatId, contextToken: handoffRoute.contextToken };
+      this.backendHandoff.captureInput({ bindingKey: handoffRoute.handoffBindingKey, workspaceRoot, prepared: routed });
+      this.startHandoffReply({ handoffBindingKey: handoffRoute.handoffBindingKey, workspaceRoot, selected: selectedBackend,
+        normalized: routed, channel });
+      dispatched = true;
+    } else {
+      dispatched = await this.dispatchPreparedTurn({ bindingKey, workspaceRoot, prepared });
+    }
     if (dispatched && dailyContextClaim) {
       dailyContextService.commit(dailyContextClaim);
     }
@@ -1647,6 +1687,10 @@ class CyberbossApp {
         return;
       }
       switch (command.name) {
+        case "backend":
+          await sourceChannel.sendText({ userId: normalized.senderId, contextToken: normalized.contextToken,
+            text: "后台命令切换尚未启用。请设置 CYBERBOSS_HANDOFF_CODEX_ENABLED=true 并重启桥接。" });
+          return;
         case "bind":
           await this.handleBindCommand(normalized, command);
           return;

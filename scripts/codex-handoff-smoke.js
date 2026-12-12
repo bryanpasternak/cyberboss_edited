@@ -17,10 +17,12 @@ async function main() {
   const config = {
     stateDir: path.join(root, "state"),
     codexCommand: process.env.CYBERBOSS_CODEX_COMMAND || "",
-    codexEndpoint: "", // Own process; do not attach to the running robot's server.
+    // Explicit opt-in for issue #2's shared-server reconnect acceptance.
+    codexEndpoint: process.argv.includes("--shared") ? process.env.CYBERBOSS_CODEX_ENDPOINT || "" : "",
     codexModel: process.env.CYBERBOSS_CODEX_MODEL || "",
     codexModelProvider: "openai",
   };
+  if (process.argv.includes("--shared") && !config.codexEndpoint) throw new Error("--shared 需要显式 CYBERBOSS_CODEX_ENDPOINT。");
   let codex = new CodexHandoffAdapter(config);
   const mock = {
     events: [],
