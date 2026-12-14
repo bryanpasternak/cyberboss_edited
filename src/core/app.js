@@ -44,6 +44,7 @@ const { SystemMessageDispatcher } = require("./system-message-dispatcher");
 const { TimelineScreenshotQueueStore } = require("./timeline-screenshot-queue-store");
 const { TurnGateStore } = require("./turn-gate-store");
 const { BackendHandoff } = require("./backend-handoff");
+const { createBackendAdapters } = require("../adapters/backend");
 const { ReminderQueueStore } = require("../adapters/channel/weixin/reminder-queue-store");
 const { ChannelRouter } = require("./channel-router");
 const { LastActiveChannelStore } = require("./last-active-channel-store");
@@ -107,7 +108,7 @@ function buildEnabledChannels(config, { identityMapStore }) {
 }
 
 class CyberbossApp {
-  constructor(config, { backendAdapters = null } = {}) {
+  constructor(config, { backendAdapters = null, contextBuilders } = {}) {
     this.config = config;
     this.identityMapStore = new IdentityMapStore({ filePath: config.identityMapFile });
     this.lastActiveChannelStore = new LastActiveChannelStore({ filePath: config.lastActiveChannelFile });
@@ -151,14 +152,10 @@ class CyberbossApp {
     this.projectServices.chatMemory = this.chatMemory.memory;
     this.projectServices.promiseMemory = this.chatMemory.promises;
     this.turnGateStore = new TurnGateStore();
-    if (!backendAdapters && config.handoffCodexEnabled) {
-      const { CodexHandoffAdapter } = require("../adapters/backend/codex");
-      const { createCodexBackendConfigs } = require("../adapters/backend/codex-profiles");
-      backendAdapters = new Map([...createCodexBackendConfigs(config)]
-        .map(([id, backendConfig]) => [id, new CodexHandoffAdapter(backendConfig, { id })]));
-    }
+    backendAdapters ??= createBackendAdapters(config);
     this.backendHandoff = backendAdapters?.size
-      ? new BackendHandoff({ stateDir: config.stateDir, adapters: backendAdapters })
+      ? new BackendHandoff({ stateDir: config.stateDir, adapters: backendAdapters,
+        contextSettings: config.backendContext, contextBuilders })
       : null;
     this.backendOperations = new Map();
     this.pendingInboundByScope = new Map();
@@ -791,6 +788,8 @@ class CyberbossApp {
       bindingKey: handoffBindingKey, workspaceRoot, kind: "reply", normalized, channel,
       run: async (signal, operation) => {
         while (this.backendHandoff.hasPendingInput(handoffBindingKey, workspaceRoot)) {
+          signal.throwIfAborted();
+          operation.restartTimeout();
           const { events, replyTarget, isSystem } = await this.backendHandoff.runTurn({
             bindingKey: handoffBindingKey, workspaceRoot, backendId: selected, signal,
             onTarget: target => { operation.replyTarget = target; },
@@ -837,29 +836,47 @@ class CyberbossApp {
       || (requested === "default" ? action : !handoff.adapters.has(requested));
     let text;
     try {
+      const state = handoff.read(handoff.storeFor(handoffBindingKey, workspaceRoot));
+      const pending = state.inbox?.length || 0;
+      const busy = this.isTurnDispatchBlocked(bindingKey, workspaceRoot)
+        || this.hasPendingInboundMessage(bindingKey, workspaceRoot)
+        || this.hasPendingImageInbound(bindingKey, workspaceRoot);
       if (invalid) {
-        const selected = handoff.selected(handoffBindingKey, workspaceRoot) || "default";
+        const selected = state.selected || "default";
         const adapter = handoff.adapters.get(selected);
         const operation = this.backendOperations.get(buildScopeKey(handoffBindingKey, workspaceRoot));
-        text = `当前后端：${selected}${adapter?.config?.codexModel ? `\n模型：${adapter.config.codexModel}` : ""}\n状态：${operation?.kind === "reply" ? "回复中／可能等待审批" : "空闲"}\n用 /backend <${[...handoff.adapters.keys(), "default"].join("|")}> 切换。\n另开线程：/backend 后台名 new\ndefault 为旧路径回退，不参与两后台的历史同步。`;
-      } else if (this.isTurnDispatchBlocked(bindingKey, workspaceRoot)
-          || this.isTurnDispatchBlocked(handoffBindingKey, workspaceRoot)
-          || this.hasPendingInboundMessage(bindingKey, workspaceRoot)
-          || this.hasPendingInboundMessage(handoffBindingKey, workspaceRoot)
-          || this.hasPendingImageInbound(bindingKey, workspaceRoot)) {
+        const approving = adapter?.hasPendingApproval?.(state.threads[selected]?.id);
+        const status = approving ? "等待审批" : operation ? "回复中" : busy ? "忙碌" : pending ? "有消息待处理" : "空闲";
+        const nativeIds = [...handoff.adapters].filter(([, a]) => a.contextMode !== "local").map(([id]) => id);
+        text = [
+          `当前后端：${selected}`, adapter?.model && `模型：${adapter.model}`,
+          `状态：${status}`, `待处理消息：${pending} 条`,
+          `用 /backend <${[...handoff.adapters.keys(), "default"].join("|")}> 切换。`,
+          nativeIds.length && `另开线程：/backend <${nativeIds.join("|")}> new`,
+          "default 为旧路径回退，不参与后台间的历史同步。",
+        ].filter(Boolean).join("\n");
+      } else if (busy) {
         text = "当前会话正在处理消息或等待审批，请稍后再切。";
       } else {
+        const fallback = requested === "default";
+        let successText = fallback ? "已回到旧 default 路径；此路径不参与后台间的历史同步。" : `已切到后端 ${requested}。`;
+        if (pending) {
+          successText += fallback
+            ? `\n已保留 ${pending} 条待处理消息。切回已注册后台后再发消息即可继续。`
+            : `\n还有 ${pending} 条待处理消息。下次发消息时由 ${requested} 一起处理。`;
+        }
         this.startBackendOperation({
-          bindingKey: handoffBindingKey, workspaceRoot, kind: "switch", normalized, channel,
+          bindingKey: handoffBindingKey, workspaceRoot, kind: "switch", normalized, channel, successText,
           run: async (signal) => {
             await handoff.select({
               bindingKey: handoffBindingKey, workspaceRoot,
-              backendId: requested === "default" ? "" : requested, replaceThread, signal,
-              legacyThreadId: this.config.handoffCodexEnabled && requested !== "default" && this.runtimeAdapter.describe().id === "codex"
-                ? this.runtimeAdapter.getSessionStore().getThreadIdForWorkspace(bindingKey, workspaceRoot) : "",
+              backendId: fallback ? "" : requested, replaceThread, signal,
+              legacyBinding: this.config.handoffCodexEnabled && !fallback
+                && this.runtimeAdapter.describe().id === "codex" && handoff.adapters.has("codex")
+                ? { backendId: "codex", threadId: this.runtimeAdapter.getSessionStore().getThreadIdForWorkspace(bindingKey, workspaceRoot) }
+                : null,
             });
           },
-          successText: requested === "default" ? "已回到旧 default 路径；此路径不参与 Codex ↔ DS 历史同步。" : `已切到后端 ${requested}。`,
         });
         return;
       }
@@ -886,7 +903,7 @@ class CyberbossApp {
         else await adapter.stop({ threadId });
         text = "已请求停止本轮；已完成的文件或工具操作不会自动撤销。";
       } else {
-        text = "当前切换后端支持 /backend、/yes、/no、/stop；其他原路径命令请先 /backend default。";
+        text = `当前切换后端支持 /backend、${adapter?.respondApproval ? "/yes、/no、" : ""}/stop；其他原路径命令请先 /backend default。`;
       }
     } catch (error) {
       text = `后端操作失败：${error.message}`;
@@ -904,12 +921,13 @@ class CyberbossApp {
     const scopeKey = buildScopeKey(bindingKey, workspaceRoot);
     const controller = new AbortController();
     this.turnGateStore.begin(bindingKey, workspaceRoot);
+    let timer;
     const operation = { kind, promise: null,
+      restartTimeout: () => timer.refresh(),
       replyTarget: { channelId: normalized.channelId || normalized.provider,
         userId: normalized.senderId, contextToken: normalized.contextToken },
       cancel: () => controller.abort(new Error("本轮已请求停止。")) };
     this.backendOperations.set(scopeKey, operation);
-    let timer;
     const timeout = new Promise((_, reject) => {
       controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
       timer = setTimeout(() => {

@@ -13,6 +13,7 @@ class CodexHandoffAdapter {
   constructor(config, { client, id = "codex" } = {}) {
     this.config = config;
     this.id = id;
+    this.contextMode = "native";
     this.client = client || new CodexRpcClient({
       endpoint: config.codexEndpoint, codexCommand: config.codexCommand,
       env: config.codexEnv, configArgs: config.codexConfigArgs,
@@ -24,6 +25,10 @@ class CodexHandoffAdapter {
     this.useFullHistory = false;
     this.claimedThreads = new Set();
   }
+
+  get model() { return this.config.codexModel; }
+
+  hasPendingApproval(threadId) { return this.approvals.has(threadId); }
 
   directory(threadId) {
     const key = createHash("sha256").update(JSON.stringify([this.id, threadId])).digest("hex");

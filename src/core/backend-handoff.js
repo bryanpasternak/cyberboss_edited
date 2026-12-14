@@ -1,11 +1,31 @@
 const { createHash } = require("node:crypto");
 const path = require("node:path");
 const { JsonCollectionStore } = require("../services/life-calendar/json-store");
+const { contextOptions, buildChatWindow } = require("./backend-context");
 
 class BackendHandoff {
-  constructor({ stateDir, adapters }) {
+  constructor({ stateDir, adapters, contextSettings = {}, contextBuilders = new Map() }) {
     this.stateDir = path.join(stateDir, "backend-handoff");
     this.adapters = adapters;
+    this.contextSettings = contextSettings;
+    this.contextBuilders = contextBuilders;
+    for (const [id, adapter] of adapters) {
+      if (!/^[a-z0-9][a-z0-9_-]*$/.test(id) || id === "default" || Object.hasOwn(Object.prototype, id)) {
+        throw new Error(`无效或保留的后台名：${id}`);
+      }
+      const mode = adapter.contextMode ?? "native";
+      if (!["native", "local"].includes(mode)) throw new Error(`${id} 的上下文模式无效。`);
+      const required = mode === "native" ? ["openThread", "resumeThread", "importHistory", "sendTurn"] : ["sendTurn"];
+      for (const method of required) {
+        if (typeof adapter[method] !== "function") throw new Error(`${id} 缺少 ${method}。`);
+      }
+    }
+  }
+
+  adapterFor(id) {
+    const adapter = this.adapters.get(id);
+    if (!adapter) throw new Error(`后端 ${id} 不可用，请手动选择其他后端。`);
+    return adapter;
   }
 
   storeFor(bindingKey, workspaceRoot) {
@@ -101,19 +121,28 @@ class BackendHandoff {
     store.write([{ ...state, inbox }]);
   }
 
-  async select({ bindingKey, workspaceRoot, backendId, replaceThread, signal, legacyThreadId = "" }) {
+  async select({ bindingKey, workspaceRoot, backendId, replaceThread, signal, legacyBinding }) {
     const store = this.storeFor(bindingKey, workspaceRoot);
     const state = this.read(store);
-    if (legacyThreadId && !state.selected && !state.threads.codex && !replaceThread) {
-      const adapter = this.adapters.get("codex");
+    const target = backendId ? this.adapterFor(backendId) : null;
+    const local = target?.contextMode === "local";
+    if (local) {
+      if (replaceThread) throw new Error(`${backendId} 不使用原生线程，不支持 new。`);
+      const options = contextOptions(this.contextSettings, backendId);
+      await target.prepare?.({ workspaceRoot, scopeId: this.scopeId(store), options, signal });
+      signal?.throwIfAborted();
+    }
+    const { backendId: legacyId, threadId: legacyThreadId } = legacyBinding || {};
+    if (legacyThreadId && !state.selected && !state.threads[legacyId] && !replaceThread) {
+      const adapter = this.adapterFor(legacyId);
       await adapter.resumeThread({ threadId: legacyThreadId, workspaceRoot, scopeId: this.scopeId(store), signal });
       await adapter.collectHistory({ threadId: legacyThreadId, signal, includeUserMessages: true,
         onEvent: event => {
           signal?.throwIfAborted();
-          if (this.appendEvent(state, { ...event, threadId: legacyThreadId, backendId: "codex" })) this.saveProgress(store, state, signal);
+          if (this.appendEvent(state, { ...event, threadId: legacyThreadId, backendId: legacyId })) this.saveProgress(store, state, signal);
         },
       });
-      state.threads.codex = { id: legacyThreadId, syncedThrough: state.history.length };
+      state.threads[legacyId] = { id: legacyThreadId, syncedThrough: state.history.length };
       this.saveProgress(store, state, signal);
     }
     const current = state.threads[state.selected];
@@ -122,19 +151,20 @@ class BackendHandoff {
       await sourceAdapter?.assertIdle?.({ threadId: current.id, workspaceRoot, scopeId: this.scopeId(store), signal });
       await this.collectNativeHistory({ store, state, adapter: sourceAdapter, thread: current, backendId: state.selected, signal });
     }
-    if (backendId) {
-      const { thread } = await this.syncThread({ store, state, backendId, workspaceRoot, replaceThread, signal });
+    if (local) {
+      if (state.selected !== backendId) state.contextStart = state.history.length;
+    } else if (backendId) {
+      const thread = await this.syncThread({ store, state, adapter: target, backendId, workspaceRoot, replaceThread, signal });
       thread.syncedThrough = state.history.length;
       state.threads[backendId] = thread;
     }
+    if (!local) delete state.contextStart;
     state.selected = backendId;
     this.saveProgress(store, state, signal);
   }
 
-  async syncThread({ store, state, backendId, workspaceRoot, replaceThread = false, through = state.history.length, signal }) {
+  async syncThread({ store, state, adapter, backendId, workspaceRoot, replaceThread = false, through = state.history.length, signal }) {
     signal?.throwIfAborted();
-    const adapter = this.adapters.get(backendId);
-    if (!adapter) throw new Error(`后端 ${backendId} 不可用，请手动选择其他后端。`);
 
     let thread = state.threads[backendId];
     if (thread && !replaceThread) {
@@ -168,7 +198,7 @@ class BackendHandoff {
       thread.syncedThrough = through;
       if (!replaceThread) this.saveProgress(store, state, signal);
     }
-    return { adapter, thread };
+    return thread;
   }
 
   appendEvent(state, event) {
@@ -195,10 +225,14 @@ class BackendHandoff {
     signal?.throwIfAborted();
     // Even recovery errors belong to the oldest pending input, not the channel
     // that happened to start draining this shared queue.
-    if (state.inbox?.length) onTarget(state.inbox[0].replyTarget);
+    if (!state.inbox?.length) throw new Error("当前没有待处理消息。");
+    onTarget(state.inbox[0].replyTarget);
+    if (state.selected !== backendId) throw new Error("当前后台已变更，请重新查看 /backend。");
     // Input is already durable in inbox. Recover old output before appending the
     // next question, so a delayed native result cannot reorder the dialogue.
-    const { adapter, thread } = await this.syncThread({ store, state, backendId, workspaceRoot, signal });
+    const adapter = this.adapterFor(backendId);
+    const local = adapter.contextMode === "local";
+    const thread = local ? null : await this.syncThread({ store, state, adapter, backendId, workspaceRoot, signal });
     signal?.throwIfAborted();
     const pending = this.read(store).inbox || [];
     // Batch only adjacent inputs with the same delivery target and turn kind.
@@ -211,28 +245,49 @@ class BackendHandoff {
     onTarget(replyTarget);
     const append = event => this.appendEvent(state, { ...event, backendId });
     const toolContext = messages.at(-1)?.toolContext;
-    const input = messages.map(({ replyTarget, toolContext, ...message }) => append(message));
-    state.inbox = pending.slice(messages.length);
+    const batch = messages.map(({ replyTarget, toolContext, ...message }) => message);
+    let context;
+    if (local) {
+      const builder = this.contextBuilders.get(backendId);
+      const selectedAt = state.contextStart ?? state.history.length;
+      const options = contextOptions(this.contextSettings, backendId);
+      context = builder
+        ? await builder({ backendId, scopeId: this.scopeId(store), workspaceRoot, signal, selectedAt,
+          history: structuredClone(state.history), input: structuredClone(batch), options })
+        : buildChatWindow({ history: state.history, selectedAt, options });
+      signal?.throwIfAborted();
+      if (!context || !Array.isArray(context.messages)) throw new Error("上下文构建失败，缺少 messages。");
+    }
+    const input = batch.map(append);
+    // A builder can await local I/O while another channel appends to the inbox.
+    state.inbox = (local ? this.read(store).inbox : pending).slice(messages.length);
     store.write([state]);
 
     const output = [];
-    await adapter.sendTurn({
-      threadId: thread.id,
-      workspaceRoot,
-      scopeId: this.scopeId(store), toolContext,
-      input,
-      signal,
-      onNotice: text => onNotice?.(text, replyTarget),
-      onEvent: (event) => {
-        signal?.throwIfAborted();
-        const record = append({ ...event, threadId: thread.id, channelId: replyTarget?.channelId });
-        if (record) {
-          output.push(record);
-          this.saveProgress(store, state, signal);
-        }
-      },
-    });
-    thread.syncedThrough = state.history.length;
+    // A later queued turn can share this signal. Retire callbacks when this
+    // turn settles so a late event cannot write an older ledger snapshot.
+    let active = true;
+    try {
+      await adapter.sendTurn({
+        threadId: thread?.id, context, workspaceRoot,
+        scopeId: this.scopeId(store), toolContext,
+        input: local ? structuredClone(input) : input, signal,
+        onNotice: text => {
+          if (active && !signal?.aborted) return onNotice?.(text, replyTarget);
+        },
+        onEvent: event => {
+          if (!active || signal?.aborted) return;
+          const record = append({ ...event, threadId: thread?.id, channelId: replyTarget?.channelId });
+          if (record) {
+            output.push(record);
+            this.saveProgress(store, state, signal);
+          }
+        },
+      });
+    } finally {
+      active = false;
+    }
+    if (thread) thread.syncedThrough = state.history.length;
     this.saveProgress(store, state, signal);
     return { events: output, replyTarget, isSystem };
   }

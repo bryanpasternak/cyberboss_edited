@@ -11,8 +11,8 @@ const { ChannelDeliveryTargetResolver } = require("../src/services/channel-deliv
 
 // Real channel normalization + identity mapping + app routing + durable ledger.
 // Model and outbound network calls are fixtures; no accounts or bots are opened.
-function multichannel(t, existingConfig) {
-  const h = createHarness(t, existingConfig, ({ a, b }) => new Map([["codex", a], ["ds", b]]));
+function multichannel(t, existingConfig, extraAdapters = []) {
+  const h = createHarness(t, existingConfig, ({ a, b }) => new Map([["codex", a], ["ds", b], ...extraAdapters]));
   const sent = [], turns = [];
   const ids = { weixin: h.identity.senderId, telegram: "101", qq: "202" };
   for (const channel of ["telegram", "qq"]) h.app.identityMapStore.link({ channel, externalId: ids[channel],
@@ -119,6 +119,26 @@ test("one shared FIFO serializes channels and keeps each reply and MCP context w
   assert.equal(h.state().inbox.length, 0);
 });
 
+test("each queued channel gets its own timeout, with a single shared busy gate", async t => {
+  const h = multichannel(t);
+  await h.send("weixin", "/backend codex");
+  h.config.backendOperationTimeoutMs = 1000;
+  const started = Promise.withResolvers();
+  h.a.reply = async (events, emit) => {
+    started.resolve();
+    await new Promise(resolve => setTimeout(resolve, 600));
+    emit({ kind: "message", role: "assistant", text: events.at(-1).text });
+  };
+  await h.receive("weixin", "first");
+  await started.promise;
+  await h.receive("qq", "second");
+  await h.receive("telegram", "/backend");
+  assert.match(h.sent.at(-1).text, /状态：回复中\n待处理消息：1 条/);
+  await h.drain();
+  assert.deepEqual(h.sent.slice(-2).map(e => [e.channelId, e.text]), [["weixin", "first"], ["qq", "second"]]);
+  assert.equal(h.app.backendOperations.size, 0);
+});
+
 test("approval raised by a queued TG turn stays in TG; linked QQ can approve the same active thread", async t => {
   const h = multichannel(t);
   await h.send("weixin", "/backend codex");
@@ -166,6 +186,37 @@ test("queued failure and timeout notices target the failing turn, not the origin
     await h.send("weixin", "retry drain");
     assert.deepEqual(h.sent.slice(-2).map(e => e.channelId), ["qq", "weixin"]);
   }
+});
+
+test("on failure the chosen local backend drains queued messages at source and handles later system wakes", async t => {
+  const calls = [];
+  const api = { contextMode: "local", async sendTurn({ input, context, toolContext, onEvent }) {
+    calls.push({ input, context, toolContext });
+    const text = input[0].role === "system" ? '{"action":"send_message","message":"wake"}' : input[0].text;
+    onEvent({ kind: "message", role: "assistant", text });
+  } };
+  const h = multichannel(t, undefined, [["api", api]]);
+  await h.send("weixin", "/backend codex");
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  h.a.reply = async () => { started.resolve(); await release.promise; throw new Error("simulated failure"); };
+  await h.receive("weixin", "failed");
+  await started.promise;
+  await h.receive("qq", "pending");
+  release.resolve();
+  await h.drain();
+  await h.send("telegram", "/backend api");
+  assert.match(h.sent.at(-1).text, /1 条待处理消息.*由 api/);
+  assert.equal(calls.length, 0);
+  await h.send("weixin", "continue");
+  assert.deepEqual(h.sent.slice(-2).map(e => [e.channelId, e.text]), [["qq", "pending"], ["weixin", "continue"]]);
+  assert.deepEqual(calls.map(c => c.toolContext.channelId), ["qq", "weixin"]);
+  assert.deepEqual(calls[0].context.messages, []);
+  assert.equal(await h.wake("api-wake"), true);
+  await h.drain();
+  assert.equal(calls[2].input[0].role, "system");
+  assert.equal(h.sent.at(-1).channelId, "weixin");
+  assert.equal(h.sent.at(-1).text, "wake");
+  assert.deepEqual(h.state().inbox, []);
 });
 
 test("switching and its failure apply to all linked channels without changing their shared selection", async t => {

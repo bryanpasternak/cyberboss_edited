@@ -91,7 +91,7 @@ const COMMAND_GROUPS = [
     actions: [
       {
         action: "backend.switch",
-        summary: "查看或切换 Codex / DS 后台（需启用 handoff）；显式 new 另开线程",
+        summary: "查看队列或切换已启用的后台；原生线程可用 new 另开",
         terminal: [],
         weixin: ["/backend", "/backend codex", "/backend ds", "/backend <id> new"],
         telegram: ["/backend", "/backend codex", "/backend ds", "/backend <id> new"],

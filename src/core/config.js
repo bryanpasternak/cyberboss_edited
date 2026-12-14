@@ -259,6 +259,7 @@ function readConfig() {
     handoffDsReasoningEffort: readTextEnv("CYBERBOSS_HANDOFF_DS_REASONING_EFFORT") || "high",
     handoffDsModelCatalog: resolveOptionalPath(readTextEnv("CYBERBOSS_HANDOFF_DS_MODEL_CATALOG")),
     backendOperationTimeoutMs: readIntEnv("CYBERBOSS_BACKEND_OPERATION_TIMEOUT_MS") || 120_000,
+    backendContext: readTextEnv("CYBERBOSS_BACKEND_CONTEXT_JSON") || {},
     codexModel: readTextEnv("CYBERBOSS_CODEX_MODEL"),
     codexModelProvider: readTextEnv("CYBERBOSS_CODEX_MODEL_PROVIDER"),
     codexReasoningEffort: readTextEnv("CYBERBOSS_CODEX_REASONING_EFFORT"),

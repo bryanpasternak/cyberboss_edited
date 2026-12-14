@@ -66,7 +66,7 @@ class FakeBackend {
   }
 }
 
-function createHarness(t, existingConfig, createAdapters) {
+function createHarness(t, existingConfig, createAdapters, contextBuilders) {
   let config = existingConfig;
   if (!config) {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "cyberboss-handoff-test-"));
@@ -121,7 +121,8 @@ function createHarness(t, existingConfig, createAdapters) {
   }
   const a = new FakeBackend(config.stateDir, "a", reply);
   const b = new FakeBackend(config.stateDir, "b", reply);
-  const app = new CyberbossApp(config, { backendAdapters: createAdapters?.({ config, a, b }) || new Map([["a", a], ["b", b]]) });
+  const app = new CyberbossApp(config, { contextBuilders,
+    backendAdapters: createAdapters?.({ config, a, b }) || new Map([["a", a], ["b", b]]) });
   app.resolveChannelById = () => channel;
   const defaultInputs = [];
   app.runtimeAdapter.sendTurn = async (turn) => {

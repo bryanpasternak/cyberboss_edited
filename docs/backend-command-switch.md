@@ -1,6 +1,6 @@
-# Codex / DeepSeek Codex 命令切换
+# 后台命令切换与上下文接口
 
-2026-12-12。基于 PR #1 的交接协调器。已关联到同一身份、同一工作目录的微信、Telegram、QQ 共用聊天账本和后台选择；在任一端切换两个 Codex 配置，其他端随之切换，保存聊天并恢复各自原线程。每轮回复仍回到该轮来源渠道。Stone Memory 多线程适配、TG 按钮、直接 API 后台留待后续。
+2026-12-14。已关联到同一身份、同一工作目录的微信、Telegram、QQ 共用聊天账本和后台选择。在任一端切换两个 Codex 配置，其他端随之切换，每轮回复仍回到该轮来源渠道。现有启动入口只注册原版 Codex 和 DeepSeek Codex。无需原生线程的后台已通过离线模拟验证，尚未接入 GPT API、Stone Memory 或 TG 按钮。
 
 ## 使用
 
@@ -19,7 +19,9 @@
 
 `/backend` 在微信、TG、QQ 显示相同的当前后台、显式配置的模型和忙闲状态。首次进入创建线程；再次切回恢复该后台原线程，先补入它离开期间所有已关联渠道的聊天、决定和已完成工具结果。`new` 明确替换该共享会话的当前后台线程绑定，其他端也使用新绑定；原线程和共同记录继续保留。
 
-回复或审批中暂不能切换；普通新消息先持久化，回复结束后继续处理。切换中收到消息仅提示“切换中”，按既有约定不保存、不排队。切换失败保留原选择；恢复失败或补传确认丢失时保留绑定并显示错误。确认丢失时不盲目再次注入。
+回复或审批中暂不能切换。普通新消息先保存，回复结束后继续处理。每轮开始时重新计算超时，单次切换和每轮处理默认各有 120 秒。切换中收到消息仅提示“切换中”，按既有约定不保存、不排队。切换失败保留原选择。恢复失败或补传确认丢失时保留绑定并显示错误，确认丢失时不盲目再次注入。
+
+`/backend` 显示待处理条数。若上一轮失败，还有消息留在收件箱，切换成功时会提示数量。下次发普通消息时，由新选的后台按顺序处理这些消息，仍各自回到原渠道。已提交给模型的失败回合保留在历史里，不会自动重发。回退到 `default` 时暂存队列，等切回已注册后台再继续。
 
 系统唤醒跟随该身份/工作目录最近使用的聊天路由和当前后台，忙时重排，`silent` 不投递到普通聊天；`send_message` 只投递正文。系统输入和普通用户输入分开执行。
 
@@ -30,6 +32,32 @@
 一个共享会话只有一条后台操作队列。微信回复中收到 TG、QQ 消息时，按到达次序处理；仅将相邻且回复目标相同的输入合为一轮。每轮持久化来源渠道、收件人和 context token，普通回复、审批提示、错误通知以及 MCP 上下文都随这一轮的来源走。关联身份可从另一端 `/yes`、`/no` 或 `/stop` 控制同一活动线程，命令确认回复到发命令的一端。切换中“提示并忽略输入”的既有规则同时适用于三端。
 
 旧版未部署的分渠道试用记录：根据当前入口、身份映射和已保存路由识别旧账本。只发现一份时复制到共享键，保留其线程 ID、事件序号、同步游标及待处理消息目的地；原文件保持不变。发现多份旧账本，或共享账本之外又发现一份未迁移记录时，显式提示先离线核对合并，停止该次入口处理；不自动覆盖、清空或重编号。未知历史群聊等无法由现有绑定发现的旧记录仍需在升级前盘点，多个版本不应同时写同一状态目录。
+
+## 如何接入一个新后台
+
+在 [后台注册入口](../src/adapters/backend/index.js) 按开关注册后台名和适配器。测试可向 `CyberbossApp(config, { backendAdapters, contextBuilders })` 传入两个 Map，前者替代默认注册表，后者按后台名提供上下文构建函数。后台名使用小写字母或数字开头，可含连字符、下划线。保留 `default`，已有后台名不要改作其他用途。
+
+| 适配器模式 | 接口与行为 |
+|---|---|
+| `native`（兼容未声明模式的旧适配器） | 实现 `openThread`、`resumeThread`、`importHistory` 和 `sendTurn`。原生线程保留各自的 ID、同步进度和补传逻辑。可选 `assertIdle`、`collectHistory`。 |
+| `local`（上下文由本地组装） | 声明 `contextMode: "local"` 并实现 `sendTurn`。可用 `prepare` 在切换前检查配置，失败不切换。无需原生线程，不支持 `new`。切入只记录历史位置，每轮组装上下文。 |
+
+两种模式都可以提供 `model` 展示名称、审批接口 `hasPendingApproval` 和 `respondApproval`、停止接口 `stop` 和清理接口 `close`。活动回合通过 `signal` 取消。适配器需要在本轮结束前用 `onEvent` 报告助手消息或工具成果，完成后返回。原生后台以 `threadId` 接续，本地组装的后台接收 `context.messages` 和单独的当前 `input`。历史只作上下文，不能把已执行的操作当作新任务。渠道投递由应用负责，适配器应只取模型所需字段，避免把内部路由和工具上下文直接发给模型。
+
+### 可选的分批滚动
+
+以下为未来后台 `demo` 的示例，配置本身不会注册后台，也不会影响 `codex` 和 `ds`。
+
+```dotenv
+CYBERBOSS_BACKEND_CONTEXT_JSON='{"demo":{"initialMessages":50,"rollAt":80,"batchSize":30}}'
+```
+
+- `initialMessages` 为切入时最多携带的历史消息数，默认 0。用户和助手各一条算两条。连续选择同一后台、重启都沿用上次切入位置，切走再切回会重新计算。
+- `rollAt` 与 `batchSize` 一起设置。示例中，组装下一轮上下文时，每满 80 条就从窗口开头移出 30 条。省略两者则保留切入以来的聊天，不自动滚动。当前输入另传一次。修改环境变量后重启生效。
+- [默认构建函数](../src/core/backend-context.js) 只取聊天的序号、角色和正文，过滤系统唤醒回合、工具事件和路由字段。移出窗口的记录仍在本地账本里。这里不生成摘要，也不限制 token 数量。
+- 切入 `local` 时账本增加可选字段 `contextStart`，记录切入前的最后一个事件序号。切回原生或默认路径时移除。旧版双 Codex 账本无需迁移。
+
+自定义构建函数可异步接收 `{ backendId, scopeId, workspaceRoot, signal, selectedAt, history, input, options }`，返回 `{ messages: [...] }`，可另附其他上下文字段。`history` 是本会话完整历史副本，`input` 是本轮输入副本，`options` 只含本后台配置。构建函数在本地运行，可用 `buildChatWindow` 计算近期窗口。后续如需增加 API 摘要，可在此处理并独立保存，避免重复写入聊天历史。构建失败或取消时当前输入仍在收件箱。参考 [独立上下文测试](../test/backend-context.test.js) 和 [模拟 API 与 Codex 往返测试](../test/codex-handoff.test.js)。
 
 ## 凭据和配置
 
@@ -84,7 +112,7 @@ DS 自动生成仅含所选模型的文本能力目录；若需要自备完整�
 离线协议/应用测试：
 
 ```powershell
-node --test test/codex-backend-profiles.test.js test/codex-handoff.test.js test/backend-handoff.test.js test/backend-multichannel.test.js test/codex-rpc-client.test.js test/codex-reconnect.test.js test/codex-approval.test.js test/system-inbound.test.js test/incremental-reply-buffer.test.js test/stream-delivery.test.js test/system-message-dispatcher.test.js test/tool-host.test.js test/command-cli.test.js
+node --test test/backend-context.test.js test/codex-backend-profiles.test.js test/codex-handoff.test.js test/backend-handoff.test.js test/backend-multichannel.test.js test/codex-rpc-client.test.js test/codex-reconnect.test.js test/codex-approval.test.js test/system-inbound.test.js test/incremental-reply-buffer.test.js test/stream-delivery.test.js test/system-message-dispatcher.test.js test/tool-host.test.js test/command-cli.test.js test/qq-adapter.test.js test/weixin-chunks.test.js test/weixin-config-store.test.js test/telegram-chunks.test.js test/channel-file-service.test.js test/life-calendar-tool-host.test.js test/voice-tool-integration.test.js
 npm run check
 git diff --check
 ```

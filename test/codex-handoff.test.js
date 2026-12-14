@@ -187,6 +187,8 @@ test("approval commands stay with the selected native thread and switching waits
   const ongoing = h.send("运行命令");
   await requested.promise;
   await new Promise(resolve => setImmediate(resolve));
+  await h.send("/backend");
+  assert.match(h.sent.at(-1).text, /状态：等待审批/);
   await h.send("/backend b");
   assert.match(h.sent.at(-1).text, /稍后再切/);
   await h.send("/yes");
@@ -372,6 +374,49 @@ test("two Codex providers with colliding native IDs keep separate histories, rec
   await restored.send("/backend ds");
   await restored.send("最后定在哪天");
   assert.equal(restored.sent.at(-1).text, "周日。");
+  await restored.app.closeBackendAdapters();
+});
+
+test("Codex → threadless API → restart → Codex imports only the missed exchange once", async t => {
+  const server = new ProtocolServer(), calls = [];
+  const make = ({ config }) => {
+    config.backendContext = JSON.stringify({ api: { initialMessages: 2, rollAt: 6, batchSize: 4 } });
+    return new Map([
+      ["codex", new CodexHandoffAdapter(config, { client: server.client })],
+      ["api", { contextMode: "local", model: "fixture",
+        async sendTurn({ threadId, context, input, onEvent }) {
+          calls.push({ threadId, context, input });
+          onEvent({ kind: "message", role: "assistant", text: "已改为周日。" });
+        } }],
+    ]);
+  };
+  const h = createHarness(t, undefined, make);
+  await h.send("/backend codex");
+  await h.send("早期闲聊");
+  await h.send("周六看电影");
+  const id = h.state().threads.codex.id;
+  await h.send("/backend api");
+  await h.send("/backend");
+  assert.match(h.sent.at(-1).text, /模型：fixture/);
+  assert.equal(calls.length, 0);
+  await h.send("改成周日");
+  assert.equal(calls[0].threadId, undefined);
+  assert.deepEqual(calls[0].context.messages.map(e => e.text), ["周六看电影", "周六。"]);
+  assert.deepEqual(calls[0].input.map(e => e.text), ["改成周日"]);
+  assert.equal(h.state().threads.api, undefined);
+  await h.app.closeBackendAdapters();
+  const restored = createHarness(t, h.config, make);
+  await restored.send("再确认一下");
+  assert.deepEqual(calls[1].context.messages.map(e => e.seq), [3, 4, 5, 6]);
+  await restored.send("/backend codex");
+  await restored.send("最后定哪天");
+  assert.equal(restored.sent.at(-1).text, "周日。");
+  assert.equal(restored.state().threads.codex.id, id);
+  assert.equal(restored.state().history[0].text, "早期闲聊");
+  const injections = server.calls.filter(c => c.method === "thread/inject_items");
+  assert.equal(injections.length, 1);
+  const imported = JSON.parse(injections[0].params.items[0].content[0].text.split("\n").at(-1));
+  assert.deepEqual(imported.map(e => e.seq), [5, 6, 7, 8]);
   await restored.app.closeBackendAdapters();
 });
 
