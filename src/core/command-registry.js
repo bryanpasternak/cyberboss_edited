@@ -93,8 +93,8 @@ const COMMAND_GROUPS = [
         action: "backend.switch",
         summary: "查看队列或切换已启用的后台；原生线程可用 new 另开",
         terminal: [],
-        weixin: ["/backend", "/backend codex", "/backend ds", "/backend <id> new"],
-        telegram: ["/backend", "/backend codex", "/backend ds", "/backend <id> new"],
+        weixin: ["/backend", "/backend codex", "/backend ds", "/backend gpt", "/backend <id> new"],
+        telegram: ["/backend", "/backend codex", "/backend ds", "/backend gpt", "/backend <id> new"],
         status: "active",
       },
       {

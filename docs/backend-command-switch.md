@@ -1,15 +1,16 @@
 # 后台命令切换与上下文接口
 
-2026-12-14。已关联到同一身份、同一工作目录的微信、Telegram、QQ 共用聊天账本和后台选择。在任一端切换两个 Codex 配置，其他端随之切换，每轮回复仍回到该轮来源渠道。现有启动入口只注册原版 Codex 和 DeepSeek Codex。无需原生线程的后台已通过离线模拟验证，尚未接入 GPT API、Stone Memory 或 TG 按钮。
+2026-12-14。已关联到同一身份、同一工作目录的微信、Telegram、QQ 共用聊天账本和后台选择。在任一端切换，其他端随之切换，每轮回复仍回到该轮来源渠道。可选原版 Codex、DeepSeek Codex 和 [GPT-5.6 Sol API](gpt-backend.md)。GPT 已通过离线模拟验证，尚未接入 Stone Memory 或 TG 按钮。
 
 ## 使用
 
-安装项目依赖，设置 `CYBERBOSS_HANDOFF_CODEX_ENABLED=true` 后重启桥接，再使用：
+安装项目依赖，双 Codex 使用 `CYBERBOSS_HANDOFF_CODEX_ENABLED=true`。GPT 另设 `CYBERBOSS_HANDOFF_GPT_ENABLED=true` 和专用密钥，按量计费，默认带最近 50 条聊天。重启桥接后可使用以下命令。
 
 ```text
 /backend
 /backend codex
 /backend ds
+/backend gpt
 /yes
 /no
 /stop
@@ -17,7 +18,7 @@
 /backend ds new
 ```
 
-`/backend` 在微信、TG、QQ 显示相同的当前后台、显式配置的模型和忙闲状态。首次进入创建线程；再次切回恢复该后台原线程，先补入它离开期间所有已关联渠道的聊天、决定和已完成工具结果。`new` 明确替换该共享会话的当前后台线程绑定，其他端也使用新绑定；原线程和共同记录继续保留。
+`/backend` 在微信、TG、QQ 显示相同的当前后台、显式配置的模型和忙闲状态。首次进入原生后台创建或接管线程，再次切回恢复该后台原线程，先补入它离开期间所有已关联渠道的聊天、决定和已完成工具结果。`new` 明确替换该共享会话的当前后台线程绑定，其他端也使用新绑定，原线程和共同记录继续保留。GPT 按轮从本地组装上下文，不支持 `new`，可用 `/backend` 查看人设、摘要和用量。
 
 回复或审批中暂不能切换。普通新消息先保存，回复结束后继续处理。每轮开始时重新计算超时，单次切换和每轮处理默认各有 120 秒。切换中收到消息仅提示“切换中”，按既有约定不保存、不排队。切换失败保留原选择。恢复失败或补传确认丢失时保留绑定并显示错误，确认丢失时不盲目再次注入。
 
@@ -46,7 +47,7 @@
 
 ### 可选的分批滚动
 
-以下为未来后台 `demo` 的示例，配置本身不会注册后台，也不会影响 `codex` 和 `ds`。
+以下为未来后台 `demo` 的通用示例。适配器可以声明 `contextDefaults` 和 `buildContext`。显式配置和应用注入的构建函数分别优先。GPT 有自己的[默认值、摘要与缓存策略](gpt-backend.md)，不影响 `codex` 和 `ds`。
 
 ```dotenv
 CYBERBOSS_BACKEND_CONTEXT_JSON='{"demo":{"initialMessages":50,"rollAt":80,"batchSize":30}}'
@@ -113,6 +114,7 @@ DS 自动生成仅含所选模型的文本能力目录；若需要自备完整�
 
 ```powershell
 node --test test/backend-context.test.js test/codex-backend-profiles.test.js test/codex-handoff.test.js test/backend-handoff.test.js test/backend-multichannel.test.js test/codex-rpc-client.test.js test/codex-reconnect.test.js test/codex-approval.test.js test/system-inbound.test.js test/incremental-reply-buffer.test.js test/stream-delivery.test.js test/system-message-dispatcher.test.js test/tool-host.test.js test/command-cli.test.js test/qq-adapter.test.js test/weixin-chunks.test.js test/weixin-config-store.test.js test/telegram-chunks.test.js test/channel-file-service.test.js test/life-calendar-tool-host.test.js test/voice-tool-integration.test.js
+node --test test/gpt-backend.test.js test/inner-monologue-service.test.js test/inner-monologue-tool-integration.test.js
 npm run check
 git diff --check
 ```
@@ -131,4 +133,4 @@ node scripts/codex-backends-smoke.js --live --interactive
 
 双后台阶段相关自动测试 134 项通过；后续多渠道共享回归结果在交接记录中追加，包含真实微信/TG/QQ 消息归一化、身份映射、应用入口和 Codex RPC 适配代码，模型与出站网络仍为测试替身。它不代表三端手机实测，正式服务保持未部署。语法及差异检查通过；文档全树审计仍有旧文档/结构问题。接入配置参考 [DeepSeek Codex 官方说明](https://api-docs.deepseek.com/quick_start/agent_integrations/codex/) 和 [Codex 自定义 provider 文档](https://developers.openai.com/codex/config-advanced#custom-model-providers)，本机实际调用结果为运行验收依据。
 
-试用异常时先用 `/backend` 查看状态；可切回 `codex` 或显式回退 `default`。需要完全停用时关闭 `CYBERBOSS_HANDOFF_CODEX_ENABLED` 并按原配置重启桥接，保留上述状态目录、原生线程和凭据文件。不要通过删除历史来恢复。
+试用异常时先用 `/backend` 查看状态，可切回 `codex` 或显式回退 `default`。需要完全停用时先切回 `default`，关闭 `CYBERBOSS_HANDOFF_CODEX_ENABLED` 和 `CYBERBOSS_HANDOFF_GPT_ENABLED` 并按原配置重启桥接，保留上述状态目录、原生线程和凭据文件。不要通过删除历史来恢复。

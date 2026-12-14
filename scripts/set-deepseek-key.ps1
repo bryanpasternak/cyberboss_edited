@@ -1,12 +1,17 @@
 param(
-  [string]$CredentialFile = (Join-Path $env:USERPROFILE '.cyberboss\backend-secrets\deepseek.dpapi')
+  [string]$CredentialFile,
+  [ValidateSet('DeepSeek', 'GPT')][string]$Provider = 'DeepSeek'
 )
 $ErrorActionPreference = 'Stop'
+if (-not $CredentialFile) {
+  $fileName = $Provider.ToLowerInvariant() + '.dpapi'
+  $CredentialFile = Join-Path $env:USERPROFILE ".cyberboss\backend-secrets\$fileName"
+}
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Security
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $dialog = New-Object System.Windows.Forms.Form
-$dialog.Text = 'Cyberboss · DeepSeek Key'
+$dialog.Text = "Cyberboss - $Provider Key"
 $dialog.Width = 570
 $dialog.Height = 240
 $dialog.StartPosition = 'CenterScreen'
@@ -15,7 +20,7 @@ $dialog.MaximizeBox = $false
 $dialog.MinimizeBox = $false
 $dialog.TopMost = $true
 $label = New-Object System.Windows.Forms.Label
-$label.Text = "Paste your DeepSeek API Key below. It stays on this PC, encrypted`r`nfor your Windows user. It will not be printed or committed to Git."
+$label.Text = "Paste your $Provider API Key below. It stays on this PC, encrypted`r`nfor your Windows user. It will not be printed or committed to Git."
 $label.SetBounds(18, 20, 525, 42)
 $inputBox = New-Object System.Windows.Forms.TextBox
 $inputBox.UseSystemPasswordChar = $true

@@ -20,9 +20,14 @@ test("profiles isolate credentials, homes, model settings and endpoints without 
   const auth = path.join(config.handoffCodexHome, "auth.json");
   fs.writeFileSync(auth, "fixture login unchanged");
   const env = { PATH: "fixture-path", OPENAI_API_KEY: "other-account", DEEPSEEK_API_KEY: "fixture-ds-key", CODEX_HOME: "old-home", CODEX_WINDOWS_REGISTERED_CORE: "desktop-only" };
+  env.CYBERBOSS_HANDOFF_GPT_API_KEY = config.handoffGptApiKey = "fixture-gpt-key";
   const before = JSON.stringify(env);
   const profiles = createCodexBackendConfigs(config, env);
   const a = profiles.get("codex"), b = profiles.get("ds");
+  for (const profile of [a, b]) {
+    assert.equal(profile.codexEnv.CYBERBOSS_HANDOFF_GPT_API_KEY, undefined);
+    assert.equal(profile.handoffGptApiKey, undefined);
+  }
   assert.equal(a.codexEnv.CODEX_HOME, config.handoffCodexHome);
   assert.equal(b.codexEnv.CODEX_HOME, config.handoffDsHome);
   assert.equal(a.codexEnv.DEEPSEEK_API_KEY, undefined);

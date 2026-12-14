@@ -152,7 +152,7 @@ class CyberbossApp {
     this.projectServices.chatMemory = this.chatMemory.memory;
     this.projectServices.promiseMemory = this.chatMemory.promises;
     this.turnGateStore = new TurnGateStore();
-    backendAdapters ??= createBackendAdapters(config);
+    backendAdapters ??= createBackendAdapters(config, { toolHost: this.projectToolHost });
     this.backendHandoff = backendAdapters?.size
       ? new BackendHandoff({ stateDir: config.stateDir, adapters: backendAdapters,
         contextSettings: config.backendContext, contextBuilders })
@@ -851,6 +851,7 @@ class CyberbossApp {
         text = [
           `当前后端：${selected}`, adapter?.model && `模型：${adapter.model}`,
           `状态：${status}`, `待处理消息：${pending} 条`,
+          adapter?.statusText?.(handoff.scopeId(handoff.storeFor(handoffBindingKey, workspaceRoot))),
           `用 /backend <${[...handoff.adapters.keys(), "default"].join("|")}> 切换。`,
           nativeIds.length && `另开线程：/backend <${nativeIds.join("|")}> new`,
           "default 为旧路径回退，不参与后台间的历史同步。",
@@ -1696,7 +1697,9 @@ class CyberbossApp {
     if (this.isTurnDispatchBlocked(bindingKey, workspaceRoot)) {
       return false;
     }
-    const dailyContextService = this.projectServices?.lifeCalendar?.dailySystemContext;
+    const adapter = selectedBackend && this.backendHandoff.adapters.get(selectedBackend);
+    const dailyContextService = adapter?.includeDailyContext === false
+      ? null : this.projectServices?.lifeCalendar?.dailySystemContext;
     const dailyContextClaim = dailyContextService?.preview?.({
       accountId: prepared.accountId,
       senderId: prepared.senderId,
@@ -1740,7 +1743,7 @@ class CyberbossApp {
       switch (command.name) {
         case "backend":
           await sourceChannel.sendText({ userId: normalized.senderId, contextToken: normalized.contextToken,
-            text: "后台命令切换尚未启用。请设置 CYBERBOSS_HANDOFF_CODEX_ENABLED=true 并重启桥接。" });
+            text: "后台命令切换尚未启用。请启用 CYBERBOSS_HANDOFF_CODEX_ENABLED 或 CYBERBOSS_HANDOFF_GPT_ENABLED 并重启桥接。" });
           return;
         case "bind":
           await this.handleBindCommand(normalized, command);

@@ -128,7 +128,7 @@ class BackendHandoff {
     const local = target?.contextMode === "local";
     if (local) {
       if (replaceThread) throw new Error(`${backendId} 不使用原生线程，不支持 new。`);
-      const options = contextOptions(this.contextSettings, backendId);
+      const options = contextOptions(this.contextSettings, backendId, target.contextDefaults);
       await target.prepare?.({ workspaceRoot, scopeId: this.scopeId(store), options, signal });
       signal?.throwIfAborted();
     }
@@ -248,9 +248,9 @@ class BackendHandoff {
     const batch = messages.map(({ replyTarget, toolContext, ...message }) => message);
     let context;
     if (local) {
-      const builder = this.contextBuilders.get(backendId);
+      const builder = this.contextBuilders.get(backendId) || adapter.buildContext?.bind(adapter);
       const selectedAt = state.contextStart ?? state.history.length;
-      const options = contextOptions(this.contextSettings, backendId);
+      const options = contextOptions(this.contextSettings, backendId, adapter.contextDefaults);
       context = builder
         ? await builder({ backendId, scopeId: this.scopeId(store), workspaceRoot, signal, selectedAt,
           history: structuredClone(state.history), input: structuredClone(batch), options })

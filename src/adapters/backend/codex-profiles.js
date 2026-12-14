@@ -26,7 +26,7 @@ function createCodexBackendConfigs(config, env = process.env) {
   }
   const commonEnv = { ...env };
   for (const key of Object.keys(commonEnv)) {
-    if (/^(OPENAI_API_KEY|OPENAI_BASE_URL|OPENAI_ORG_ID|OPENAI_ORGANIZATION|OPENAI_PROJECT_ID|DEEPSEEK_API_KEY|CYBERBOSS_HANDOFF_DS_API_KEY|CYBERBOSS_DS_API_KEY|CODEX_API_KEY|CODEX_HOME|CODEX_PROFILE|CODEX_INTERNAL_ORIGINATOR_OVERRIDE|CODEX_WINDOWS_REGISTERED_CORE)$/i.test(key)) delete commonEnv[key];
+    if (/^(OPENAI_API_KEY|OPENAI_BASE_URL|OPENAI_ORG_ID|OPENAI_ORGANIZATION|OPENAI_PROJECT_ID|DEEPSEEK_API_KEY|CYBERBOSS_HANDOFF_(DS|GPT)_API_KEY|CYBERBOSS_DS_API_KEY|CODEX_API_KEY|CODEX_HOME|CODEX_PROFILE|CODEX_INTERNAL_ORIGINATOR_OVERRIDE|CODEX_WINDOWS_REGISTERED_CORE)$/i.test(key)) delete commonEnv[key];
   }
   const toml = value => value && typeof value === "object" && !Array.isArray(value)
     ? `{${Object.entries(value).map(([key, entry]) => `${key}=${toml(entry)}`).join(",")}}`
@@ -36,7 +36,7 @@ function createCodexBackendConfigs(config, env = process.env) {
   const dsKey = config.handoffDsApiKey || env[keyName] || env.DEEPSEEK_API_KEY || "";
   const model = config.handoffDsModel || "deepseek-flash";
   const catalog = config.handoffDsModelCatalog || path.join(dsHome, "cyberboss-models.json");
-  const { handoffDsApiKey: _privateDsKey, ...sharedConfig } = config;
+  const { handoffDsApiKey: _privateDsKey, handoffGptApiKey: _privateGptKey, ...sharedConfig } = config;
   const base = {
     ...sharedConfig,
     codexCommand: resolveIsolatedCommand(config.codexCommand, env),
