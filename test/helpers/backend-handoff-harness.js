@@ -10,6 +10,14 @@ const { DiaryService } = require("../../src/services/diary-service");
 const monologue = "刚想到电影院门口那家爆米花。";
 const diary = "今天约好了周六看电影。";
 
+// Same MCP shape as the native ledger. Neither tool arguments nor raw output
+// should be needed by a local backend to know the diary was written.
+function movieDiary() {
+  return { kind: "tool", toolName: "cyberboss_tools.cyberboss_diary_append",
+    status: "completed", input: { text: "private diary body" },
+    output: { content: [{ type: "text", text: "Diary appended to private/path" }] } };
+}
+
 class FakeBackend {
   constructor(stateDir, id, reply) {
     this.dir = path.join(stateDir, `fake-${id}`);
@@ -159,4 +167,4 @@ function createHarness(t, existingConfig, createAdapters, contextBuilders) {
 }
 
 
-module.exports = { createHarness, FakeBackend, monologue, diary };
+module.exports = { createHarness, FakeBackend, monologue, diary, movieDiary };

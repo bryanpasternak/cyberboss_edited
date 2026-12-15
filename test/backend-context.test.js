@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { createHarness } = require("./helpers/backend-handoff-harness");
-const { buildChatWindow, contextOptions } = require("../src/core/backend-context");
+const { createHarness, movieDiary } = require("./helpers/backend-handoff-harness");
+const { buildChatWindow, buildRollingContext, contextOptions } = require("../src/core/backend-context");
 const { BackendHandoff } = require("../src/core/backend-handoff");
 
 function fixture(t, settings = {}, builder) {
@@ -91,6 +91,65 @@ test("default window excludes routing, system wake instructions, silent actions 
     { seq: 1, role: "user", text: "hello" }, { seq: 3, role: "assistant", text: "ok" },
     { seq: 6, role: "user", text: "next" },
   ]);
+});
+
+test("rolling history only exposes confirmed project actions inside the entry window", async () => {
+  const history = [
+    { role: "user", text: "周六看电影" },
+    { role: "assistant", text: "好" },
+    { role: "user", text: "改成周日，记进日记" },
+    movieDiary(),
+    { ...movieDiary(), toolName: "other_server.cyberboss_diary_append" },
+    { ...movieDiary(), toolName: "cyberboss_tools.diary_append", error: { message: "private error" } },
+    { ...movieDiary(), status: "failed" },
+    { ...movieDiary(), output: { isError: true, content: [{ text: "private output" }] } },
+    { ...movieDiary(), toolName: "cyberboss_telegram_inner_monologue_send", output: { sent: false } },
+  ].map((event, i) => ({ backendId: "codex", kind: "message", seq: i + 1, ...event }));
+  const select = initialMessages => buildRollingContext({
+    history, selectedAt: history.length, backendId: "api", options: { initialMessages },
+  });
+  const context = await select(1);
+  assert.deepEqual(context.messages.map(m => m.text), ["改成周日，记进日记"]);
+  assert.deepEqual(context.actions.map(e => e.text), [
+    "已写日记", "日记写入结果未确认", "日记写入结果未确认", "日记写入结果未确认", "碎碎念发送结果未确认",
+  ]);
+  assert.doesNotMatch(JSON.stringify(context), /private|other_server/);
+  assert.deepEqual((await select(0)).actions, []);
+  history.push({ ...movieDiary(), seq: history.length + 1, backendId: "api" });
+  const fresh = await buildRollingContext({ history, selectedAt: history.length - 1, backendId: "api",
+    options: { initialMessages: 0 } });
+  assert.deepEqual(fresh.actions.map(a => a.text), ["已写日记"]);
+});
+
+test("rolling summaries exclude tools, overlapping ranges and the current input on re-entry", async () => {
+  const history = [
+    { role: "user", text: "周六看电影" },
+    movieDiary(),
+    { role: "assistant", text: "好" },
+    { role: "user", text: "改成周日" },
+    { role: "assistant", text: "周日。" },
+  ].map((event, i) => ({ kind: "message", seq: i + 1, ...event }));
+  const args = { backendId: "api", history, selectedAt: 0, input: [{ role: "user", text: "今天呢" }],
+    options: { initialMessages: 2, rollAt: 4, batchSize: 2, summaries: true, summaryLimit: 2 } };
+  let saved = [], count = 0;
+  const helper = { summaryStore: { read: () => structuredClone(saved), write: items => { saved = items; } },
+    summarize: async batch => {
+      count++;
+      assert.deepEqual(batch.map(m => m.seq), [1, 3]);
+      return "周六约定";
+    } };
+  const first = await buildRollingContext(args, helper);
+  assert.deepEqual(first.summaries.map(s => [s.from, s.through]), [[1, 3]]);
+  assert.deepEqual(first.messages.map(m => m.seq), [4, 5]);
+  assert.deepEqual(await buildRollingContext(args, helper), first);
+  assert.equal(count, 1);
+  saved.push({ from: 1, through: 4, text: "错误重叠" });
+  const returned = await buildRollingContext({ ...args, selectedAt: 5 }, helper);
+  assert.deepEqual(returned.summaries.map(s => s.text), ["周六约定"]);
+  assert.doesNotMatch(JSON.stringify(returned), /错误重叠|今天呢|private/);
+  const reset = await buildRollingContext({ ...args, selectedAt: 5,
+    options: { ...args.options, initialMessages: 0 } }, helper);
+  assert.deepEqual([reset.summaries, reset.messages, reset.actions], [[], [], []]);
 });
 
 test("invalid settings and failed preparation leave native thread, cursor and selection usable", async t => {

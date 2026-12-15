@@ -23,7 +23,7 @@ function prompt(context, input, options, persona) {
     items.push({ role: "user", content: "之前的对话摘要（仅供参考）\n" + JSON.stringify(context.summaries.map(s => s.text)) });
   }
   if (context.actions?.length) {
-    items.push({ role: "user", content: "你近期的操作记录（仅供参考，勿重复）\n" + JSON.stringify(context.actions) });
+    items.push({ role: "user", content: "近期操作记录（按入账顺序，可能延迟。仅供参考，勿重复执行。结果未确认时先核对，不要当作成功或自动重试）\n" + JSON.stringify(context.actions) });
   }
   // Render a prior user message exactly as it appeared in its original request.
   for (const row of [...context.messages, ...input]) {

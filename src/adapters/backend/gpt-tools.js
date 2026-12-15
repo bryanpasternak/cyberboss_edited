@@ -46,6 +46,7 @@ async function performTool(call, tools, turn, host, stateDir) {
       ...toolContext, workspaceRoot, runtimeId: "gpt",
     });
   } catch {
+    onEvent({ kind: "tool", toolName: call.name, sourceId: "gpt-tool:" + id, status: "unconfirmed" });
     throw new Error("工具执行结果未确认，请核对日记或 TG，未自动重试。");
   }
   const output = call.name === DIARY

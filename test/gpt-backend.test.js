@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { createHarness } = require("./helpers/backend-handoff-harness");
+const { createHarness, movieDiary, monologue } = require("./helpers/backend-handoff-harness");
 const { buildOpeningTurnText } = require("../src/adapters/runtime/shared-instructions");
 const { exportDraft } = require("../scripts/gpt-persona-draft");
 const { createBackendAdapters } = require("../src/adapters/backend");
@@ -93,8 +93,10 @@ test("Codex → GPT → DS → Codex uses zero SM, history once, no transport me
   assert.equal(body.model, "gpt-5.6-sol");
   assert.equal(body.input[0].content[0].prompt_cache_breakpoint.ttl, "12h");
   assert.deepEqual(body.prompt_cache_options, { mode: "implicit", ttl: "30m" });
-  assert.deepEqual(body.input.map(m => m.role), ["developer", "user", "assistant", "user"]);
-  assert.match(body.input[1].content, /周六看电影/);
+  assert.deepEqual(body.input.map(m => m.role), ["developer", "user", "user", "assistant", "user"]);
+  assert.match(body.input[1].content, /已发送碎碎念/);
+  assert.ok(!request.body.includes(monologue));
+  assert.match(body.input[2].content, /周六看电影/);
   assert.equal(request.body.split("改成周日").length, 2);
   assert.doesNotMatch(request.body, /fake-gpt|tg:101|fake-person|fake-account|CYBERBOSS_HANDOFF_CONTEXT/);
   await h.send("/backend");
@@ -107,6 +109,49 @@ test("Codex → GPT → DS → Codex uses zero SM, history once, no transport me
   assert.equal(h.state().threads.codex.id, original);
   assert.equal(h.sent.at(-1).text, "周日。");
   assert.equal(h.state().threads.gpt, undefined);
+});
+
+test("GPT → Codex → GPT keeps the correction and quiet diary across cache states and restart", async t => {
+  let baseline;
+  for (const mode of ["cold", "hit", "expired", "off", "restart"]) {
+    const options = { cache: mode !== "off", summaries: false };
+    let h = harness(t, options);
+    const response = cached => Response.json({ status: "completed", output: [message("收到。")],
+      usage: { input_tokens: 2000, output_tokens: 5, input_tokens_details: { cached_tokens: cached } } });
+    await h.send("/backend gpt");
+    h.replies.push(response(mode === "expired" ? 1200 : 0));
+    await h.send("周六看电影");
+    await h.send("/backend codex");
+    const id = h.state().threads.codex.id;
+    let writes = 0;
+    h.a.reply = (_, emit) => { writes++; emit(movieDiary()); };
+    await h.send("改成周日，记进日记");
+    await h.send("/backend gpt");
+    const before = h.state();
+    if (mode === "restart") h = harness(t, options, h.config);
+    h.replies.push(response(mode === "hit" ? 1200 : 0));
+    await h.send("最后定哪天，写好了吗？");
+    const { body, request } = h.calls.at(-1);
+    assert.match(request.body, /已写日记/);
+    assert.doesNotMatch(request.body, /private|tg:101|fake-person|cyberboss_tools/);
+    assert.equal(request.body.split("最后定哪天").length, 2);
+    assert.equal(request.body.split("改成周日").length, 2);
+    const dialog = body.input.slice(1).map(m => m.content.replace(/"timestamp":"[^"]+"/g, '"timestamp":"time"'));
+    baseline ||= dialog;
+    assert.deepEqual(dialog, baseline, mode);
+    assert.equal(body.prompt_cache_options.mode, options.cache ? "implicit" : "explicit");
+    assert.deepEqual(h.state().threads, before.threads);
+    assert.equal(h.state().contextStart, before.contextStart);
+    assert.deepEqual(h.state().history.slice(0, -2), before.history);
+    assert.equal(h.state().history.filter(e => e.kind === "tool").length, 1);
+    assert.equal(writes, 1);
+    await h.send("/backend codex");
+    await h.send("/backend codex");
+    assert.equal(h.state().threads.codex.id, id);
+    assert.deepEqual(h.a.imports.at(-1).events.map(e => e.text), ["最后定哪天，写好了吗？", "收到。"]);
+    assert.equal(h.a.read(id).requests.filter(r => r.type === "import").length, 2);
+    assert.equal(h.a.read(id).events.filter(e => e.kind === "tool").length, 1);
+  }
 });
 
 test("rolling summaries survive restart, never enter shared history and reuse stable prefixes", async t => {
@@ -137,6 +182,35 @@ test("rolling summaries survive restart, never enter shared history and reuse st
   assert.equal(r.state().history.length, 8);
   assert.doesNotMatch(JSON.stringify(r.state()), /摘要甲|摘要乙/);
   assert.deepEqual(conversationRows(r.state().history, 6).map(m => m.text), ["第四轮", "收到。"]);
+});
+
+test("re-entry reuses only non-overlapping summaries and reads the current memory snapshot even with cache off", async t => {
+  const options = { initialMessages: 2, rollAt: 4, batchSize: 2 };
+  const h = harness(t, options);
+  h.gpt.readMemories = async () => [{ version: 1, text: "旧记忆" }];
+  await h.send("/backend gpt");
+  await h.send("原文甲");
+  await h.send("原文乙");
+  h.replies.push([message("短摘要甲")]);
+  await h.send("周六看电影");
+  assert.match(h.calls.at(-1).request.body, /旧记忆.*短摘要甲.*原文乙/);
+  assert.doesNotMatch(h.calls.at(-2).request.body, /旧记忆|周六看电影/);
+  await h.send("/backend codex");
+  await h.send("改成周日");
+  await h.send("/backend gpt");
+  const r = harness(t, { ...options, cache: false }, h.config);
+  r.gpt.readMemories = async ({ scopeId }) => {
+    assert.equal(scopeId, r.scopeId);
+    return [{ version: 2, text: "新记忆" }];
+  };
+  await r.send("最后哪天");
+  assert.equal(r.calls.length, 1);
+  const { request, body } = r.calls[0];
+  assert.match(request.body, /新记忆.*短摘要甲.*改成周日.*最后哪天/);
+  assert.doesNotMatch(request.body, /旧记忆|原文甲|原文乙|周六看电影/);
+  assert.equal(body.prompt_cache_options.mode, "explicit");
+  assert.equal(request.body.split("最后哪天").length, 2);
+  assert.doesNotMatch(JSON.stringify(r.state().history), /旧记忆|新记忆|短摘要甲/);
 });
 
 test("failed summary retains originals for chat then retries without losing or duplicating messages", async t => {
@@ -287,6 +361,10 @@ test("an unconfirmed TG delivery cannot be blindly replayed", async t => {
   await h.wake("same");
   assert.equal(attempts, 1);
   assert.match(h.sent.at(-1).text, /结果不确定/);
+  await h.send("刚才发了吗");
+  assert.match(h.calls.at(-1).request.body, /碎碎念发送结果未确认/);
+  assert.doesNotMatch(h.calls.at(-1).request.body, /delivery uncertain|once|again/);
+  assert.equal(h.state().history.filter(e => e.status === "unconfirmed").length, 1);
 });
 
 test("oversized input stays in ledger, no fetch and the next small turn recovers", async t => {

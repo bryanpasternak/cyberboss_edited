@@ -58,7 +58,9 @@ CYBERBOSS_BACKEND_CONTEXT_JSON='{"demo":{"initialMessages":50,"rollAt":80,"batch
 - [默认构建函数](../src/core/backend-context.js) 只取聊天的序号、角色和正文，过滤系统唤醒回合、工具事件和路由字段。移出窗口的记录仍在本地账本里。这里不生成摘要，也不限制 token 数量。
 - 切入 `local` 时账本增加可选字段 `contextStart`，记录切入前的最后一个事件序号。切回原生或默认路径时移除。旧版双 Codex 账本无需迁移。
 
-自定义构建函数可异步接收 `{ backendId, scopeId, workspaceRoot, signal, selectedAt, history, input, options }`，返回 `{ messages: [...] }`，可另附其他上下文字段。`history` 是本会话完整历史副本，`input` 是本轮输入副本，`options` 只含本后台配置。构建函数在本地运行，可用 `buildChatWindow` 计算近期窗口。后续如需增加 API 摘要，可在此处理并独立保存，避免重复写入聊天历史。构建失败或取消时当前输入仍在收件箱。参考 [独立上下文测试](../test/backend-context.test.js) 和 [模拟 API 与 Codex 往返测试](../test/codex-handoff.test.js)。
+自定义构建函数可异步接收 `{ backendId, scopeId, workspaceRoot, signal, selectedAt, history, input, options }`，返回 `{ messages: [...] }`，可另附其他上下文字段。`history` 是本会话完整历史副本，`input` 是本轮输入副本，`options` 只含本后台配置。构建函数在本地运行，可用 `buildChatWindow` 计算近期窗口。构建失败或取消时当前输入仍在收件箱。参考 [独立上下文测试](../test/backend-context.test.js) 和 [模拟 API 与 Codex 往返测试](../test/codex-handoff.test.js)。
+
+GPT 使用核心模块的 `buildRollingContext`，按切入位置筛选聊天、分批滚动、处理摘要范围重叠和历史字节预算。[近期操作提示](../src/core/backend-actions.js)单独生成，不送进摘要。需要复用这套规则的后台可传入各自的摘要存储和生成函数，返回空摘要时保留预算内的原文，抛错时保留待处理输入。GPT 仍负责请求模型、缓存、计费和读写本会话的摘要文件。其他后台可以继续使用简单的 `buildChatWindow`。
 
 ## 凭据和配置
 

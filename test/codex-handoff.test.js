@@ -4,6 +4,7 @@ const path = require("node:path");
 const test = require("node:test");
 const { CodexRpcClient } = require("../src/adapters/runtime/codex/rpc-client");
 const { CodexHandoffAdapter } = require("../src/adapters/backend/codex");
+const { GptBackend } = require("../src/adapters/backend/gpt");
 const { createHarness } = require("./helpers/backend-handoff-harness");
 const { CyberbossApp } = require("../src/core/app");
 const { SystemMessageDispatcher } = require("../src/core/system-message-dispatcher");
@@ -171,6 +172,65 @@ test("completed commands, diffs, quiet MCP diary and missed notifications are ha
   assert.ok(!JSON.stringify(events).includes("fixture internal text"));
   await h.send("/backend codex");
   assert.equal(h.state().history.filter(event => event.kind === "tool").length, 4);
+});
+
+test("native protocol and GPT exchange a quiet diary and a TG thought without replaying side effects", async t => {
+  const h = harness(t);
+  const calls = [], deliveries = [];
+  const thought = "fixture thought from GPT";
+  const diary = "private text from native";
+  h.app.channels.get("telegram").sendText = async payload => deliveries.push(payload);
+  const gpt = new GptBackend({ stateDir: h.config.stateDir, handoffGptApiKey: "fake" }, {
+    toolHost: h.app.projectToolHost,
+    fetchImpl: async (_, request) => {
+      calls.push(JSON.parse(request.body));
+      const output = calls.length === 2
+        ? [{ type: "function_call", call_id: "thought", name: "cyberboss_telegram_inner_monologue_send",
+          arguments: JSON.stringify({ text: thought }) }]
+        : [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "收到。" }] }];
+      return Response.json({ status: "completed", output });
+    },
+  });
+  h.app.backendHandoff.adapters.set("gpt", gpt);
+  h.app.backendHandoff.contextSettings = {};
+  const send = text => h.send(text, "101");
+  await send("/backend gpt");
+  await send("周六看电影");
+  await send("/backend codex");
+  const id = h.state().threads.codex.id;
+  h.server.onTurn = (thread, turn) => {
+    // Only visible in the paginated history. No assistant text confirms the action.
+    h.server.item(thread, turn, { type: "mcpToolCall", server: "cyberboss_tools",
+      tool: "cyberboss_diary_append", arguments: { text: diary }, status: "completed",
+      result: { content: [{ type: "text", text: "Diary appended to private/path" }] } }, false);
+    h.server.item(thread, turn, { type: "mcpToolCall", server: "cyberboss_tools",
+      tool: "telegram_inner_monologue_send", status: "completed",
+      result: { structuredContent: { sent: true, userId: "private target", text: "private thought" } } });
+    h.server.finish(thread, turn);
+  };
+  await send("改成周日，记录一下");
+  await send("/backend gpt");
+  await send("最后哪天，发一段新碎碎念吧");
+  assert.equal(calls.length, 3);
+  const input = JSON.stringify(calls[1].input);
+  // The missed notification is harvested after the live one. Keep ledger order.
+  assert.deepEqual(input.match(/已写日记|已发送碎碎念/g), ["已发送碎碎念", "已写日记"]);
+  assert.match(input, /周六看电影.*改成周日/);
+  assert.doesNotMatch(input, /private|tg:101|cyberboss_tools|CYBERBOSS_HANDOFF_CONTEXT/);
+  assert.equal(deliveries.length, 1);
+  assert.equal(deliveries[0].userId, "101");
+  await send("/backend codex");
+  await send("/backend gpt");
+  await send("/backend codex");
+  assert.equal(h.state().threads.codex.id, id);
+  const imports = h.server.calls.filter(c => c.method === "thread/inject_items");
+  assert.equal(imports.length, 2);
+  const changes = imports[1].params.items[0].content[0].text;
+  assert.ok(changes.includes(thought));
+  assert.doesNotMatch(changes, /private|周六看电影/);
+  assert.equal(h.state().history.filter(e => e.kind === "tool").length, 3);
+  assert.equal(h.server.calls.filter(c => c.method === "turn/start").length, 1);
+  assert.equal(deliveries.length, 1);
 });
 
 test("approval commands stay with the selected native thread and switching waits", async t => {

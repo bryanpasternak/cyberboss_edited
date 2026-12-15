@@ -1,6 +1,4 @@
-const { createHash } = require("node:crypto");
-const { chatMessages } = require("../../core/backend-context");
-const { resolveSystemReplyDelivery } = require("../../core/stream-delivery");
+const { buildRollingContext, conversationRows } = require("../../core/backend-context");
 const { outputText, stateFile } = require("./gpt-responses");
 
 const defaults = {
@@ -20,60 +18,7 @@ function checkOptions(options) {
   }
 }
 
-// A projection for local context and future incremental SM imports. No SM
-// connection, delivery tokens, synthetic wake instructions or tool payloads.
-function conversationRows(history, afterSeq = 0) {
-  const rows = [];
-  for (const event of chatMessages(history)) {
-    const { seq, createdAt: timestamp, role } = event;
-    let { text } = event;
-    if (seq <= afterSeq || !text) continue;
-    // Imported native opening turns may contain both persona and private
-    // opening context, each followed by a Current user message delimiter.
-    if (role === "user" && event.sourceThreadId) {
-      if (/^WECHAT SESSION INSTRUCTIONS REFRESH|^<!-- cyberboss-internal:|^SYSTEM ACTION MODE:/m.test(text)) continue;
-      const parts = text.split(/\r?\nCurrent user message:\r?\n/);
-      if (parts.length === 1 && text.startsWith("WECHAT SESSION INSTRUCTIONS")) continue;
-      text = parts.at(-1);
-    }
-    if (!text || /^CYBERBOSS_HANDOFF_CONTEXT\r?\n/.test(text)) continue;
-    rows.push({ seq, timestamp, role, text });
-  }
-  return rows;
-}
-
-// Remember recent GPT actions without loading diary files, tool arguments,
-// route identifiers or internal triggers into the next request.
-function recentActions(history, afterSeq) {
-  const actions = [];
-  let wake = false;
-  for (const e of history) {
-    if (e.seq <= afterSeq || e.backendId !== "gpt") continue;
-    if (e.role === "system" || e.role === "user") wake = e.role === "system";
-    let text;
-    if (e.toolName === "cyberboss_diary_append" && e.output?.written) text = "已写日记";
-    if (e.toolName === "cyberboss_telegram_inner_monologue_send" && e.output?.sent) text = "碎碎念：" + e.output.text;
-    if (wake && e.role === "assistant") {
-      const reply = resolveSystemReplyDelivery(e.text);
-      if (reply.kind === "send_message") text = "主动消息：" + reply.message;
-    }
-    if (text) actions.push({ timestamp: e.createdAt, text: text.slice(0, 500) });
-  }
-  return actions.slice(-5);
-}
-
-function batchLength(messages, start, options) {
-  const { batchSize, maxHistoryBytes, rollAt } = options;
-  if (start === messages.length || (messages.length - start < rollAt &&
-      Buffer.byteLength(JSON.stringify(messages.slice(start))) <= maxHistoryBytes)) return 0;
-  let end = Math.min(start + batchSize, messages.length);
-  // Keep consecutive user inputs and the corresponding answer together.
-  while (end < messages.length &&
-    !(messages[end - 1].role === "assistant" && messages[end].role === "user")) end++;
-  return end - start;
-}
-
-async function summarize(client, batch, { scopeId, signal, options }) {
+async function requestSummary(client, batch, { scopeId, signal, options }) {
   const output = await client.request({
     scopeId, signal, purpose: "summary", maxBytes: options.maxRequestBytes,
     body: {
@@ -91,61 +36,20 @@ async function summarize(client, batch, { scopeId, signal, options }) {
   return text;
 }
 
-async function buildGptContext(client, args) {
-  const { history, selectedAt, options, scopeId, signal } = args;
-  checkOptions(options);
-  const rows = conversationRows(history);
-  const before = rows.filter(row => row.seq <= selectedAt).length;
-  let start = Math.max(0, before - options.initialMessages);
-  const file = stateFile(client.stateDir, scopeId, "summaries");
-  const saved = options.summaries ? file.read() : [];
-  // Every summary covers a disjoint range. On re-entry a raw message wins
-  // over any older summary that overlaps the new initial window.
-  const summaries = options.initialMessages ? saved.filter(s => s.through < (rows[start]?.seq ?? Infinity)) : [];
-  const byHash = new Map(saved.map(s => [s.hash, s]));
-  let delayed = false;
-  for (;;) {
-    const count = batchLength(rows, start, options);
-    if (!count) break;
-    if (options.summaries) {
-      const batch = rows.slice(start, start + count);
-      const hash = createHash("sha256").update(JSON.stringify(batch)).digest("hex");
-      let summary = byHash.get(hash);
-      if (!summary) {
-        let text;
-        try {
-          text = await summarize(client, batch, args);
-        } catch (error) {
-          signal?.throwIfAborted();
-          if ([401, 403, 429].includes(error.status)) throw error;
-          // Never advance a failed summary. Retain the source and retry next turn.
-          delayed = true;
-          break;
-        }
-        signal?.throwIfAborted();
-        summary = { from: batch[0].seq, through: batch.at(-1).seq, hash, text };
-        saved.push(summary);
-        file.write(saved);
+function buildGptContext(client, args) {
+  checkOptions(args.options);
+  return buildRollingContext(args, {
+    summaryStore: stateFile(client.stateDir, args.scopeId, "summaries"),
+    async summarize(batch) {
+      try {
+        return await requestSummary(client, batch, args);
+      } catch (error) {
+        args.signal?.throwIfAborted();
+        if ([401, 403, 429].includes(error.status)) throw error;
+        return null;
       }
-      summaries.push(summary);
-    }
-    start += count;
-  }
-  // A failed oversized turn must not block all future turns. Limit the raw
-  // fallback to the most recent rows and keep all originals in the ledger.
-  let first = rows.length, bytes = 2;
-  while (first > start) {
-    bytes += Buffer.byteLength(JSON.stringify(rows[first - 1])) + (first < rows.length ? 1 : 0);
-    if (bytes > options.maxHistoryBytes) break;
-    first--;
-  }
-  const recent = [];
-  for (const item of summaries.sort((a, b) => b.through - a.through)) {
-    if (!recent.length || item.through < recent[0].from) recent.unshift(item);
-    if (recent.length === options.summaryLimit) break;
-  }
-  const actions = recentActions(history, Math.max(selectedAt, rows[first - 1]?.seq || 0));
-  return { messages: rows.slice(first), summaries: recent, actions, delayed, omitted: first - start, options };
+    },
+  });
 }
 
 module.exports = { defaults, checkOptions, buildGptContext, conversationRows };
