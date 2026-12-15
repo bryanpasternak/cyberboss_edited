@@ -60,7 +60,7 @@ test("codex adapter reinitializes when the websocket transport has dropped", asy
     filename: mcpConfigPath,
     loaded: true,
     exports: {
-      resolveCodexProjectToolMcpServerConfig() {
+      resolveCodexMcpServerConfigs() {
         return null;
       },
     },
@@ -164,7 +164,7 @@ test("codex adapter lets configured env model and effort override stored session
     filename: mcpConfigPath,
     loaded: true,
     exports: {
-      resolveCodexProjectToolMcpServerConfig() {
+      resolveCodexMcpServerConfigs() {
         return null;
       },
     },

@@ -1193,4 +1193,4 @@ function normalizeNumericErrorCode(value) {
   return Number.isFinite(numeric) ? numeric : null;
 }
 
-module.exports = { StreamDelivery };
+module.exports = { StreamDelivery, resolveSystemReplyDelivery };

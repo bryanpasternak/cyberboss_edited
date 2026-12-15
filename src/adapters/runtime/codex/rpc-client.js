@@ -13,12 +13,13 @@ const CODEX_CLIENT_INFO = {
 };
 
 class CodexRpcClient {
-  constructor({ endpoint = "", env = process.env, codexCommand = "", extraWritableRoots = [], mcpServerConfig = null }) {
+  constructor({ endpoint = "", env = process.env, codexCommand = "", extraWritableRoots = [], mcpServerConfig = null, configArgs = [] }) {
     this.endpoint = endpoint;
     this.env = env;
     this.codexCommand = codexCommand || resolveDefaultCodexCommand(env);
     this.extraWritableRoots = normalizeWritableRoots(extraWritableRoots);
     this.mcpServerConfig = mcpServerConfig;
+    this.configArgs = configArgs;
     this.mode = endpoint ? "websocket" : "spawn";
     this.socket = null;
     this.child = null;
@@ -53,11 +54,12 @@ class CodexRpcClient {
 
     for (const command of commandCandidates) {
       try {
-        const spawnSpec = buildSpawnSpec(command, this.mcpServerConfig);
+        const spawnSpec = buildSpawnSpec(command, this.mcpServerConfig, this.configArgs);
         child = spawn(spawnSpec.command, spawnSpec.args, {
           env: { ...this.env },
           stdio: ["pipe", "pipe", "pipe"],
           shell: false,
+          windowsHide: true,
         });
         break;
       } catch (error) {
@@ -75,8 +77,14 @@ class CodexRpcClient {
     }
 
     this.child = child;
+    this.stdoutBuffer = "";
+    // Drain stderr to prevent a verbose child from blocking on a full pipe.
+    // Provider diagnostics may contain credentials, so do not echo it to chat.
+    child.stderr.resume();
     child.on("error", () => {
+      if (this.child !== child) return;
       this.isReady = false;
+      this.failPending(new Error("Codex process failed"));
     });
     child.stdout.on("data", (chunk) => {
       this.stdoutBuffer += chunk.toString("utf8");
@@ -90,13 +98,16 @@ class CodexRpcClient {
       }
     });
     child.on("close", () => {
+      if (this.child !== child) return;
       this.isReady = false;
+      this.child = null;
+      this.failPending(new Error("Codex process closed"));
     });
   }
 
   async connectWebSocket() {
     await new Promise((resolve, reject) => {
-      const socket = new WebSocket(this.endpoint);
+      const socket = new WebSocket(this.endpoint, { handshakeTimeout: 30_000 });
       this.socket = socket;
       socket.on("open", () => resolve());
       socket.on("error", (error) => reject(error));
@@ -107,10 +118,10 @@ class CodexRpcClient {
         }
       });
       socket.on("close", () => {
+        if (this.socket !== socket) return;
         this.isReady = false;
-        if (this.socket === socket) {
-          this.socket = null;
-        }
+        this.socket = null;
+        this.failPending(new Error("Codex websocket closed"));
       });
     });
   }
@@ -211,6 +222,7 @@ class CodexRpcClient {
   }
 
   async close() {
+    this.failPending(new Error("Codex client closed"));
     if (this.socket) {
       try {
         this.socket.close();
@@ -230,14 +242,32 @@ class CodexRpcClient {
     this.isReady = false;
   }
 
-  async sendRequest(method, params) {
+  failPending(error) {
+    for (const { reject } of this.pending.values()) reject(error);
+    this.pending.clear();
+    for (const listener of this.messageListeners) {
+      listener({ method: "transport/closed", params: { message: error.message } });
+    }
+  }
+
+  async sendRequest(method, params, { signal, timeoutMs } = {}) {
+    signal?.throwIfAborted();
     const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const payload = JSON.stringify({ id, method, params });
+    let timer;
+    let onAbort;
     const responsePromise = new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
+      onAbort = () => reject(signal.reason);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (timeoutMs) timer = setTimeout(() => reject(new Error(`Codex ${method} timed out`)), timeoutMs);
+      try { this.sendRaw(payload); } catch (error) { reject(error); }
     });
-    this.sendRaw(payload);
-    return responsePromise;
+    return responsePromise.finally(() => {
+      this.pending.delete(id);
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    });
   }
 
   async sendNotification(method, params) {
@@ -277,7 +307,9 @@ class CodexRpcClient {
       const { resolve, reject } = this.pending.get(String(parsed.id));
       this.pending.delete(String(parsed.id));
       if (parsed.error) {
-        reject(new Error(parsed.error.message || "Codex RPC request failed"));
+        const error = new Error(parsed.error.message || "Codex RPC request failed");
+        error.rpcCode = parsed.error.code;
+        reject(error);
         return;
       }
       resolve(parsed);
@@ -312,9 +344,9 @@ function buildCodexCommandCandidates(configuredCommand) {
   return [DEFAULT_CODEX_COMMAND];
 }
 
-function buildSpawnSpec(command, mcpServerConfig = null) {
-  const configArgs = buildCodexConfigArgs(mcpServerConfig);
-  if (IS_WINDOWS) {
+function buildSpawnSpec(command, mcpServerConfig = null, extraConfigArgs = []) {
+  const configArgs = [...buildCodexConfigArgs(mcpServerConfig), ...extraConfigArgs];
+  if (IS_WINDOWS && !/\.exe$/i.test(command)) {
     return {
       command: "cmd.exe",
       args: ["/c", command, ...configArgs, "app-server"],

@@ -99,6 +99,8 @@ async function main() {
   installRuntimeErrorHooks();
   const argv = process.argv.slice(2);
   const config = readConfig();
+  // The CLI owns this process. Do not pass the GPT credential to child runtimes.
+  delete process.env.CYBERBOSS_HANDOFF_GPT_API_KEY;
   ensureBootstrapFiles(config);
   const command = config.mode || "help";
   let app = null;

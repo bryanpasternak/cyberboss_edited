@@ -90,6 +90,14 @@ const COMMAND_GROUPS = [
     label: "Workspace & Thread",
     actions: [
       {
+        action: "backend.switch",
+        summary: "查看队列或切换已启用的后台；原生线程可用 new 另开",
+        terminal: [],
+        weixin: ["/backend", "/backend codex", "/backend ds", "/backend gpt", "/backend <id> new"],
+        telegram: ["/backend", "/backend codex", "/backend ds", "/backend gpt", "/backend <id> new"],
+        status: "active",
+      },
+      {
         action: "workspace.bind",
         summary: "Bind the current chat to a workspace directory",
         terminal: [],
