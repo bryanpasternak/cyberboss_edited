@@ -6,9 +6,10 @@ import Drawer from './components/Drawer.vue'
 import Icon from './components/Icon.vue'
 import { useChat } from './services/chat.ts'
 import { mockChat } from './mocks/chat.ts'
+import { live, webChat } from './services/live.ts'
 
 const demo = ref({ stream: true, failNext: false })
-const chat = useChat(mockChat(demo.value))
+const chat = useChat(live ? webChat : mockChat(demo.value))
 const { items, typing, busy, before, loading, loadFailed } = chat
 const timeline = ref<InstanceType<typeof Timeline>>()
 const drawer = ref<InstanceType<typeof Drawer>>()

@@ -2,10 +2,11 @@
 import { nextTick, ref } from 'vue'
 import Icon from './Icon.vue'
 import type { DemoOptions } from '../mocks/chat.ts'
+import { live, usageToday } from '../services/live.ts'
 
 const links = {
   chat: '聊天', diary: '日记', thoughts: '碎碎念', album: '相册',
-  palette: '外观', sliders: '预览设置',
+  palette: '外观', sliders: live ? '用量与设备' : '预览设置',
 }
 type Page = keyof typeof links
 const hints = {
@@ -20,6 +21,12 @@ const demo = defineModel<DemoOptions>('demo', { required: true })
 const dialog = ref<HTMLDialogElement>()
 const page = ref<Page>('chat')
 const back = ref<HTMLButtonElement>()
+const usage = ref('')
+async function loadUsage() {
+  usage.value = '正在读取…'
+  try { usage.value = (await usageToday()).usage }
+  catch { usage.value = '暂时无法读取，请稍后再试。' }
+}
 
 function open() {
   page.value = 'chat'
@@ -28,6 +35,7 @@ function open() {
 function choose(key: Page) {
   if (key === 'chat') return dialog.value!.close()
   page.value = key
+  if (live && key === 'sliders') void loadUsage()
   nextTick(() => back.value?.focus())
 }
 function goBack() {
@@ -75,11 +83,24 @@ defineExpose({ open })
           <p>也可以轻点聊天页右上角，随时切换。</p>
         </template>
         <template v-else-if="page === 'sliders'">
-          <p>这是本地模拟聊天。消息不会发给 AI，刷新后恢复示例对话。</p>
-          <label><input type="checkbox" v-model="demo.stream" />流式回复</label>
-          <label><input type="checkbox" v-model="demo.failNext" />让下一条发送失败</label>
-          <button class="action" :disabled="busy || locked" @click="simulateSwitch">模拟后台切换（5 秒）</button>
-          <p v-if="busy">等当前回复结束后再试。</p>
+          <template v-if="live">
+            <h3>GPT-5.6 Sol</h3>
+            <p class="usage" aria-live="polite">{{ usage }}</p>
+            <p>仅统计这个网页，按北京时间每日重置。金额为估算，实际以 OpenAI 账单为准。</p>
+            <button class="action" @click="loadUsage">刷新用量</button>
+            <p>发送时会将近期对话与已配置的背景一起交给 OpenAI。网页记录独立保存在家里的电脑上。</p>
+          </template>
+          <template v-else>
+            <p>这是本地模拟聊天。消息不会发给 AI，刷新后恢复示例对话。</p>
+            <label><input type="checkbox" v-model="demo.stream" />流式回复</label>
+            <label><input type="checkbox" v-model="demo.failNext" />让下一条发送失败</label>
+            <button class="action" :disabled="busy || locked" @click="simulateSwitch">模拟后台切换（5 秒）</button>
+            <p v-if="busy">等当前回复结束后再试。</p>
+          </template>
+          <form v-if="live" class="logout" method="post" action="/auth/logout">
+            <button type="submit">退出这台设备</button>
+            <p>退出后，下次需要在电脑上重新配对。</p>
+          </form>
         </template>
         <div v-else class="placeholder">
           <Icon :name="page" />
@@ -154,6 +175,7 @@ nav .sliders { color: var(--muted); font-size: 15px; }
 nav .sliders svg { height: 20px; }
 @media (hover: hover) { nav button:hover { background: var(--selected); } }
 .panel { padding: 8px 22px; }
+.usage { background:var(--selected);color:var(--text);border-radius:15px;padding:14px;font-variant-numeric:tabular-nums; }
 .panel-title { display: flex; align-items: center; gap: 5px; margin: 0 0 19px -12px; }
 .panel-title button { width: 44px; height: 44px; }
 h2 { margin: 0; font-size: 21px; }
@@ -167,6 +189,9 @@ p { color: var(--muted); font-size: 15px; line-height: 1.75; }
   font-size: 15px;
 }
 .action:disabled { opacity: .6; }
+.logout { margin-top: 34px; border-top: 1px solid var(--selected); padding-top: 12px; }
+.logout button { color: var(--error); min-height: 44px; }
+.logout p { margin-top: 0; font-size: 13px; }
 .placeholder { text-align: center; margin: 40px auto; max-width: 215px; }
 .placeholder > svg { width: 40px; height: 40px; color: var(--highlight); }
 label { display: flex; gap: 10px; align-items: center; min-height: 52px; cursor: pointer; }

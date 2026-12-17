@@ -6,3 +6,11 @@ playwright-report/
 *.tsbuildinfo
 .env*
 .local/
+dist-paired/
+*.log
+*.pid
+*.sqlite*
+*.db*
+*.pem
+*.key
+*.dpapi

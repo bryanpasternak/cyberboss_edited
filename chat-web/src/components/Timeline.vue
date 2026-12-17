@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { ChatItem } from '../services/chat.ts'
 import Icon from './Icon.vue'
+import { live } from '../services/live.ts'
 
 const props = defineProps<{
   items: ChatItem[]
@@ -39,15 +40,23 @@ function formatTime(time: number) {
   return label + ' ' + date.toTimeString().slice(0, 5)
 }
 
+// A scroll event from bottom() can arrive after a keyboard resize, before
+// ResizeObserver can pin again. Only moving up should detach the reader.
+let lastTop = 0
 function bottom() {
   following.value = true
   unread.value = 0
-  if (feed.value) feed.value.scrollTop = feed.value.scrollHeight
+  if (feed.value) {
+    feed.value.scrollTop = feed.value.scrollHeight
+    lastTop = feed.value.scrollTop
+  }
 }
 
 function onScroll() {
   const el = feed.value!
-  following.value = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+  const nearEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+  if (nearEnd || el.scrollTop < lastTop) following.value = nearEnd
+  lastTop = el.scrollTop
   if (following.value) unread.value = 0
   if (el.scrollTop < 64 && !props.loading && props.hasOlder && !props.loadFailed) emit('older')
 }
@@ -119,7 +128,13 @@ defineExpose({ bottom })
           <button v-else-if="hasOlder" :disabled="loading" @click="emit('older')">
             {{ loading ? '正在加载…' : '更早的消息' }}
           </button>
-          <span v-else>已经到最早的消息了</span>
+          <span v-else-if="items.length">已经到最早的消息了</span>
+        </div>
+        <div v-if="live && !items.length && !loading && !loadFailed" class="welcome">
+          <div class="avatar"></div>
+          <strong>CyberBoss</strong>
+          <span>GPT-5.6 Sol · 发消息开始聊天</span>
+          <small>按 API 用量计费 · 记录保存在家里的电脑上</small>
         </div>
         <section v-for="day in days" :key="day.day">
           <template v-for="(item, i) in day.lines" :key="item.id">
@@ -135,10 +150,10 @@ defineExpose({ bottom })
                   @pointercancel="cancelPress" @pointerleave="cancelPress"
                 >{{ item.text }}</div>
                 <button v-if="item.status === 'failed'" class="warning" :disabled="locked" @click="emit('retry', item)">
-                  {{ locked ? '切换完成后可重试' : '未发送 · 点击重试' }}
+                  {{ locked ? '切换完成后可重试' : (item.detail || '未发送') + ' · 点击重试' }}
                 </button>
                 <span v-else-if="item.status === 'unknown'" class="warning">送达状态未知，请先确认</span>
-                <span v-else-if="item.status === 'interrupted'" class="warning">回复已中断</span>
+                <span v-else-if="item.status === 'interrupted'" class="warning">{{ item.detail || '回复中断，刷新查看结果' }}</span>
                 <span v-else-if="item.status === 'queued' || item.status === 'sending'" class="pending">
                   {{ item.status === 'queued' ? '排队中' : '发送中' }}
                 </span>
@@ -201,6 +216,10 @@ section:last-child { min-height: 100cqh; }
   text-shadow: 0 1px 5px var(--glow);
 }
 .earlier { min-height: 56px; }
+.welcome { margin: 12dvh auto 0; text-align:center; display:grid; justify-items:center; gap:7px; font-size:15px; color:var(--muted); }
+.welcome strong { color:var(--text); font-size:22px; }
+.welcome .avatar { width:72px; height:72px; box-shadow:0 0 0 4px var(--glow); margin-bottom:8px; }
+.welcome small { font-size:12px; }
 .earlier button { min-height: 44px; }
 time { gap: 12px; margin: 0 0 7px; }
 time::before, time::after { content: ''; height: 1px; width: 34px; background: currentColor; opacity: .38; }

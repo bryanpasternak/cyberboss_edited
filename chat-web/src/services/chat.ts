@@ -8,12 +8,13 @@ export interface Message {
 }
 
 export interface HistoryPage {
-  items: Message[] // oldest first
+  items: ChatItem[] // oldest first
   before: string | null
 }
 
 export type ReplyEvent =
-  | { type: 'rejected' } // confirmed not received, safe to retry
+  | { type: 'rejected'; detail?: string } // confirmed not received, safe to retry
+  | { type: 'error'; detail: string }
   | { type: 'accepted' }
   | { type: 'delta'; text: string }
   | { type: 'complete'; message: Message }
@@ -21,10 +22,12 @@ export type ReplyEvent =
 export interface ChatSource {
   history(before?: string): Promise<HistoryPage>
   send(message: Message): AsyncIterable<ReplyEvent>
+  resume?(message: Message): AsyncIterable<ReplyEvent>
 }
 
 export interface ChatItem extends Message {
-  status?: 'queued' | 'sending' | 'failed' | 'unknown' | 'interrupted' | 'streaming'
+  status?: 'queued' | 'sending' | 'failed' | 'unknown' | 'interrupted' | 'streaming' | 'pending'
+  detail?: string
 }
 
 export function useChat(source: ChatSource) {
@@ -41,8 +44,10 @@ export function useChat(source: ChatSource) {
     loadFailed.value = false
     try {
       const page = await source.history(before.value)
-      items.value.unshift(...page.items)
+      const ids = new Set(items.value.map(i => i.id))
+      items.value.unshift(...page.items.filter(i => !ids.has(i.id)))
       before.value = page.before
+      if (items.value.some(i => i.status === 'pending')) void drain()
     } catch {
       loadFailed.value = true
     } finally {
@@ -51,13 +56,23 @@ export function useChat(source: ChatSource) {
   }
 
   async function deliver(item: ChatItem) {
-    item.status = 'sending'
+    const recovering = item.status === 'pending' && source.resume
+    item.status = recovering ? undefined : 'sending'
+    item.detail = undefined
+    if (recovering) typing.value = true
     let partial: ChatItem | undefined
     try {
       const { id, text, role, time } = item
-      for await (const event of source.send({ id, text, role, time })) {
+      for await (const event of (recovering ? recovering(item) : source.send({ id, text, role, time }))) {
+        if (event.type === 'error') {
+          const target = partial ?? item
+          target.status = 'interrupted'
+          target.detail = event.detail
+          return
+        }
         if (event.type === 'rejected') {
           item.status = 'failed'
+          item.detail = event.detail
           return
         }
         item.status = undefined
@@ -90,7 +105,7 @@ export function useChat(source: ChatSource) {
     busy.value = true
     try {
       let next: ChatItem | undefined
-      while ((next = items.value.find(item => item.status === 'queued'))) {
+      while ((next = items.value.find(item => item.status === 'pending' || item.status === 'queued'))) {
         await deliver(next)
       }
     } finally {
