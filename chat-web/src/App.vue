@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import Space from './components/Space.vue'
+import type { Section } from './services/space.ts'
 import Timeline from './components/Timeline.vue'
 import Composer from './components/Composer.vue'
 import Drawer from './components/Drawer.vue'
@@ -13,6 +15,22 @@ const chat = useChat(live ? webChat : mockChat(demo.value))
 const { items, typing, busy, before, loading, loadFailed } = chat
 const timeline = ref<InstanceType<typeof Timeline>>()
 const drawer = ref<InstanceType<typeof Drawer>>()
+const section = ref<Section>('chat')
+const space = ref<InstanceType<typeof Space>>()
+function navigate(id: Section) {
+  section.value = id
+  space.value?.reset()
+}
+async function find() {
+  if (section.value === 'chat') section.value = 'apps'
+  await nextTick()
+  space.value?.find()
+}
+async function jump(id: string) {
+  section.value = 'chat'
+  await nextTick()
+  timeline.value?.reveal(id)
+}
 const locked = ref(false)
 const night = ref(false)
 
@@ -70,11 +88,14 @@ onUnmounted(() => {
         <Icon :name="night ? 'sun' : 'moon'" />
       </button>
     </header>
-    <Timeline ref="timeline" :items="items" :typing="typing" :loading="loading" :locked="locked"
+    <Space ref="space" v-if="section !== 'chat'" :page="section" :items="items" :loading="loading"
+      :has-older="before !== null" :failed="loadFailed" @older="chat.loadOlder" @jump="jump"
+      @navigate="navigate" @settings="drawer?.open($event)" />
+    <Timeline v-show="section === 'chat'" ref="timeline" :items="items" :typing="typing" :loading="loading" :locked="locked"
       :load-failed="loadFailed" :has-older="before !== null" @older="chat.loadOlder"
       @retry="item => !locked && chat.retry(item)" />
-    <Composer :locked="locked" @send="send" />
-    <Drawer ref="drawer" v-model:night="night" v-model:demo="demo" :busy="busy" :locked="locked"
+    <Composer v-show="section === 'chat'" :locked="locked" @send="send" />
+    <Drawer ref="drawer" @find="find" :section="section" @navigate="navigate" v-model:night="night" v-model:demo="demo" :busy="busy" :locked="locked"
       @simulate-switch="simulateSwitch" />
   </div>
 </template>

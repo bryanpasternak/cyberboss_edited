@@ -54,11 +54,15 @@ test('history stays put with incoming reply, then jump back to newest', async ({
 test('drawer, theme persistence, reserved pages and the preview controls', async ({ page }) => {
   const menu = page.getByRole('button', { name: '打开菜单' })
   await menu.tap()
+  await page.getByRole('dialog').getByText('应用', { exact: true }).tap()
   for (const name of ['相册', '日记', '碎碎念']) {
-    await page.getByRole('button', { name, exact: true }).tap()
+    await page.getByRole('main').getByRole('button', { name, exact: true }).tap()
     await expect(page.getByRole('dialog', { name })).toBeVisible()
-    await page.getByRole('button', { name: '返回主菜单' }).tap()
+    await page.getByRole('button', { name: '回到应用' }).tap()
   }
+  await menu.tap()
+  await page.getByRole('dialog').getByText('聊天', { exact: true }).tap()
+  await menu.tap()
   await page.getByRole('button', { name: '外观' }).tap()
   await page.getByRole('button', { name: '夜幕', exact: true }).tap()
   await page.reload()

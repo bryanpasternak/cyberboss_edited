@@ -116,7 +116,15 @@ async function copy() {
   clearTimeout(toastTimer)
   toastTimer = setTimeout(() => { toast.value = '' }, 2000)
 }
-defineExpose({ bottom })
+function reveal(id: string) {
+  const index = props.items.findIndex(item => item.id === id)
+  const bubble = feed.value?.querySelectorAll<HTMLElement>('article .bubble[tabindex]')[index]
+  if (!bubble) return
+  following.value = false
+  bubble.scrollIntoView({ block: 'center' })
+  bubble.focus({ preventScroll: true })
+}
+defineExpose({ bottom, reveal })
 </script>
 
 <template>
@@ -182,6 +190,7 @@ defineExpose({ bottom })
 </template>
 
 <style scoped>
+.bubble:focus { outline: 2px solid var(--highlight); outline-offset: 3px; }
 .timeline { flex: 1; position: relative; min-height: 0; }
 .feed {
   container-type: size;

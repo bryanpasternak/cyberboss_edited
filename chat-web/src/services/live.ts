@@ -71,3 +71,52 @@ export const webChat: ChatSource = {
   history: before => read<HistoryPage>('/api/history' + (before ? '?before=' + encodeURIComponent(before) : '')),
   send, resume
 }
+
+export const effortOptions = { low: '低', medium: '中', high: '高', xhigh: '极高' } as const
+export interface SessionProfile {
+  pairs: number
+  effort: keyof typeof effortOptions
+  legacy: boolean
+  shared: boolean
+  archive: boolean
+  carry: boolean
+  note: string
+}
+export interface SessionState {
+  profile: SessionProfile
+  pending: number
+  archived: number
+  latest: number | null
+  available: boolean
+  syncing: boolean
+  warning: boolean
+  selected: number
+  total: number
+}
+
+export async function sessionSettings(profile?: SessionProfile): Promise<SessionState | null> {
+  const response = await fetch('/api/session', {
+    method: profile ? 'POST' : 'GET',
+    headers: profile ? { ...headers, 'Content-Type': 'application/json' } : headers,
+    body: profile ? JSON.stringify(profile) : undefined,
+    cache: 'no-store', signal: AbortSignal.timeout(18000),
+  })
+  checkLogin(response)
+  if (response.status === 404) return null
+  if (response.status === 400) throw new Error('设置格式不正确，请检查输入或确认电脑已支持自定义轮数。')
+  if (response.status === 409) throw new Error('电脑尚未启用共享记忆，请关闭读取和归档后再保存。')
+  if (!response.ok) throw new Error('暂时无法连接电脑，请稍后再试。')
+  const state: SessionState = await response.json()
+  const p = state?.profile
+  if (!p || !Number.isSafeInteger(p.pairs) || p.pairs < 0 || !Object.hasOwn(effortOptions, p.effort)
+    || typeof p.note !== 'string' || p.note.length > 600
+    || ![p.legacy, p.shared, p.archive, p.carry, state.available, state.syncing, state.warning]
+      .every(value => typeof value === 'boolean')
+    || ![state.pending, state.archived, state.selected, state.total].every(Number.isSafeInteger)
+    || (state.latest !== null && !Number.isSafeInteger(state.latest))) {
+    throw new Error('电脑返回的设置格式不兼容，请检查版本。')
+  }
+  // Only these editable fields may round-trip to the server.
+  const { pairs, effort, legacy, shared, archive, carry, note } = p
+  return { ...state, profile: { pairs, effort, legacy, shared, archive, carry, note } }
+}

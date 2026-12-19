@@ -1,25 +1,27 @@
 <script setup lang="ts">
-import { nextTick, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import Icon from './Icon.vue'
+import { sections, tools, pins, toggle, temporary, type Section, type Setting, type Tool } from '../services/space.ts'
+import SessionSettings from './SessionSettings.vue'
 import type { DemoOptions } from '../mocks/chat.ts'
 import { live, usageToday } from '../services/live.ts'
 
-const links = {
-  chat: '聊天', diary: '日记', thoughts: '碎碎念', album: '相册',
-  palette: '外观', sliders: live ? '用量与设备' : '预览设置',
+const titles = {
+  menu: '侧边栏', settings: '设置', palette: '外观', session: '会话设置',
+  sliders: live ? '用量与设备' : '预览设置',
 }
-type Page = keyof typeof links
-const hints = {
-  diary: '以后可以在这里，按日期翻阅写下的日记。',
-  thoughts: '以后可以在这里，重读那些突然想告诉你的小事。',
-  album: '以后可以在这里，收藏聊天里的照片。',
-}
-defineProps<{ busy: boolean; locked: boolean }>()
-const emit = defineEmits<{ simulateSwitch: [] }>()
+type Panel = keyof typeof titles
+const pinOptions = tools.filter(tool => tool.id !== 'chat')
+const settings = tools.filter(tool => tool.id !== 'chat' && tool.id !== 'find')
+const editing = ref(false)
+const shortcuts = computed(() => pinOptions.filter(tool => editing.value || pins.value.includes(tool.id)))
+defineProps<{ busy: boolean; locked: boolean; section: Section }>()
+const emit = defineEmits<{ simulateSwitch: []; navigate: [section: Section]; find: [] }>()
 const night = defineModel<boolean>('night', { required: true })
 const demo = defineModel<DemoOptions>('demo', { required: true })
 const dialog = ref<HTMLDialogElement>()
-const page = ref<Page>('chat')
+const page = ref<Panel>('menu')
+const parent = ref<'settings' | 'menu'>('menu')
 const back = ref<HTMLButtonElement>()
 const usage = ref('')
 async function loadUsage() {
@@ -28,20 +30,44 @@ async function loadUsage() {
   catch { usage.value = '暂时无法读取，请稍后再试。' }
 }
 
-function open() {
-  page.value = 'chat'
+function open(target?: Setting) {
+  editing.value = false
+  page.value = 'menu'
   dialog.value!.showModal()
+  dialog.value!.scrollTop = 0
+  if (target) showPanel(target)
 }
-function choose(key: Page) {
-  if (key === 'chat') return dialog.value!.close()
+function navigate(target: Section) {
+  dialog.value!.close()
+  emit('navigate', target)
+}
+function shortcut(id: Tool) {
+  if (editing.value) return toggle(id)
+  if (id === 'find') {
+    dialog.value!.close()
+    emit('find')
+  } else if (id !== 'chat') showPanel(id)
+}
+function showPanel(key: Setting | 'settings') {
+  parent.value = page.value === 'settings' ? 'settings' : 'menu'
+  editing.value = false
+  dialog.value!.scrollTop = 0
   page.value = key
   if (live && key === 'sliders') void loadUsage()
   nextTick(() => back.value?.focus())
 }
 function goBack() {
-  if (page.value === 'chat') return dialog.value!.close()
-  page.value = 'chat'
-  nextTick(() => dialog.value?.querySelector<HTMLButtonElement>('[aria-current]')?.focus())
+  if (editing.value) { editing.value = false; return }
+  if (page.value === 'menu') return dialog.value!.close()
+  const from = page.value
+  page.value = parent.value
+  parent.value = 'menu'
+  nextTick(() => {
+    const el = dialog.value?.querySelector<HTMLButtonElement>('[data-panel="' + from + '"]')
+    const active = dialog.value?.querySelector<HTMLButtonElement>('[aria-current]')
+    const target = el ?? active
+    target?.focus()
+  })
 }
 function simulateSwitch() {
   dialog.value!.close()
@@ -52,27 +78,51 @@ defineExpose({ open })
 </script>
 
 <template>
-  <dialog ref="dialog" :aria-label="page === 'chat' ? '侧边栏' : links[page]"
+  <dialog ref="dialog" :aria-label="titles[page]"
     @click.self="dialog?.close()" @cancel.prevent="goBack">
-    <div class="drawer">
+    <div class="drawer" :class="{ settings: page === 'session', root: page === 'menu' }">
       <div class="cover">
         <button class="close" aria-label="关闭菜单" @click="dialog?.close()"><Icon name="close" /></button>
       </div>
-      <div v-if="page === 'chat'" class="menu">
+      <div v-if="page === 'menu'" class="menu">
         <h2 class="brand">CyberBoss</h2>
         <nav aria-label="主菜单">
-          <button v-for="(label, key) in links" :key="key" :aria-current="key === 'chat' ? 'page' : undefined"
-            :class="key" @click="choose(key)">
+          <button v-for="(label, key) in sections" :key="key" :aria-current="key === section ? 'page' : undefined"
+            @click="navigate(key)">
             <Icon :name="key" />{{ label }}
           </button>
         </nav>
+        <div class="pin-title">
+          <h3>常用</h3>
+          <button @click="editing = !editing">{{ editing ? '完成' : '编辑' }}</button>
+        </div>
+        <nav class="pins" aria-label="常用应用">
+          <button v-for="tool in shortcuts" :key="tool.id" :data-panel="tool.id"
+            :aria-pressed="editing ? pins.includes(tool.id) : undefined" @click="shortcut(tool.id)">
+            <Icon :name="tool.id" />{{ tool.title }}
+            <span v-if="editing" class="mark"><Icon v-if="pins.includes(tool.id)" name="check" /></span>
+          </button>
+          <button v-if="!shortcuts.length" @click="editing = true">＋ 固定常用应用</button>
+        </nav>
+        <p v-if="temporary" class="notice">浏览器无法保存，固定项仅本次有效。</p>
+      </div>
+      <div v-if="page === 'menu'" class="base">
+        <button data-panel="settings" @click="showPanel('settings')"><Icon name="settings" />设置</button>
       </div>
       <div v-else class="panel">
         <div class="panel-title">
-          <button ref="back" aria-label="返回主菜单" @click="goBack"><Icon name="back" /></button>
-          <h2>{{ links[page] }}</h2>
+          <button ref="back" :aria-label="parent === 'settings' ? '返回设置' : '返回主菜单'" @click="goBack"><Icon name="back" /></button>
+          <h2>{{ titles[page] }}</h2>
         </div>
-        <template v-if="page === 'palette'">
+        <nav v-if="page === 'settings'" aria-label="设置选项">
+          <button v-for="item in settings" :key="item.id" :data-panel="item.id" @click="shortcut(item.id)">
+            <Icon :name="item.id" />{{ item.title }}<Icon class="arrow" name="arrow" />
+          </button>
+        </nav>
+        <template v-else-if="page === 'session'">
+          <SessionSettings v-if="live" />
+        </template>
+        <template v-else-if="page === 'palette'">
           <div class="themes" role="group" aria-label="主题">
             <button v-for="(name, i) in ['暮色', '夜幕']" :key="name" :aria-pressed="night === !!i"
               @click="night = !!i">
@@ -102,11 +152,6 @@ defineExpose({ open })
             <p>退出后，下次需要在电脑上重新配对。</p>
           </form>
         </template>
-        <div v-else class="placeholder">
-          <Icon :name="page" />
-          <p>{{ hints[page] }}</p>
-          <button class="action" @click="dialog?.close()">回到聊天</button>
-        </div>
       </div>
     </div>
   </dialog>
@@ -136,6 +181,7 @@ dialog::backdrop { background: #10163966; }
   flex-direction: column;
   padding-bottom: max(24px, env(safe-area-inset-bottom));
 }
+.drawer.root { padding-bottom: 0; }
 .cover {
   background: url('/art/illustrations.webp') 80.35% 5.26% / 278.67% auto;
   aspect-ratio: 450 / 254;
@@ -143,6 +189,9 @@ dialog::backdrop { background: #10163966; }
   mask-image: linear-gradient(black 88%, transparent);
 }
 [data-night="true"] .cover { background-color: #3c4578; background-blend-mode: multiply; }
+.settings .cover { aspect-ratio: auto; height: env(safe-area-inset-top); background: none; mask-image: none; }
+.settings .panel-title { padding-right: 35px; }
+.settings .close { left: auto; right: 14px; top: 11px; z-index: 1; }
 .close {
   position: absolute;
   left: 12px;
@@ -153,14 +202,15 @@ dialog::backdrop { background: #10163966; }
   border-radius: 50%;
 }
 .close svg { width: 20px; }
-.menu, nav { display: flex; flex-direction: column; flex: 1; }
-.menu, .panel { padding: 0 14px; }
-h2.brand { margin: 6px 0 24px 13px; font-size: 32px; }
-nav { gap: 6px; }
-nav button {
+.menu { display: flex; flex-direction: column; flex: 1; padding: 0 14px; }
+h2.brand { margin: 6px 0 17px 13px; font-size: 32px; }
+nav { display: flex; flex-direction: column; gap: 4px; }
+nav button, .base button {
   justify-content: start;
-  padding: 14px 17px;
-  gap: 18px;
+  width: 100%;
+  min-height: 50px;
+  padding: 10px 16px;
+  gap: 16px;
   border-radius: 14px;
   font-size: 18px;
   font-weight: 500;
@@ -169,11 +219,30 @@ nav button[aria-current], .themes [aria-pressed="true"] {
   color: var(--highlight);
   background: var(--selected);
 }
-nav button.palette { margin-top: auto; }
-nav .album { margin-bottom: 20px; }
-nav .sliders { color: var(--muted); font-size: 15px; }
-nav .sliders svg { height: 20px; }
-@media (hover: hover) { nav button:hover { background: var(--selected); } }
+.pin-title { display: flex; align-items: center; justify-content: space-between; margin: 15px 12px 1px;
+  border-top: 1px solid var(--selected); padding-top: 6px; }
+.pin-title h3, .pin-title button { font-size: 14px; font-weight: 500; color: var(--muted); margin: 0; }
+.pin-title button { min-width: 44px; min-height: 44px; color: var(--highlight); }
+.pins { gap: 0; }
+.pins button { font-size: 16px; min-height: 45px; }
+.pins svg, .base svg, .arrow { width: 21px; height: 21px; }
+.pins button > svg { color: var(--muted); }
+.mark, .arrow { margin-left: auto; }
+.mark { display: grid; place-items: center; width: 21px; height: 21px; border: 1px solid var(--placeholder); border-radius: 50%; }
+[aria-pressed=true] .mark { background: var(--accent); border-color: var(--accent); color: white; }
+.mark svg { width: 15px; height: 15px; stroke-width: 3px; }
+.base { position: sticky; bottom: 0; margin-top: 12px; padding: 4px 14px max(12px, env(safe-area-inset-bottom));
+  background: var(--paper); box-shadow: 0 -1px 0 var(--selected); }
+.base button { font-size: 16px; color: var(--muted); }
+.notice { margin: 6px 12px; font-size: 13px; }
+@media (max-height: 700px) {
+  .drawer:not(.settings) .cover { max-height: 19dvh; background-position-y: 9%; }
+  h2.brand { font-size: 26px; margin-bottom: 6px; }
+  nav { gap: 0; }
+  nav button { min-height: 44px; }
+  .pin-title { margin-top: 7px; padding-top: 0; }
+}
+@media (hover: hover) { nav button:hover, .base button:hover { background: var(--selected); } }
 .panel { padding: 8px 22px; }
 .usage { background:var(--selected);color:var(--text);border-radius:15px;padding:14px;font-variant-numeric:tabular-nums; }
 .panel-title { display: flex; align-items: center; gap: 5px; margin: 0 0 19px -12px; }
@@ -192,8 +261,6 @@ p { color: var(--muted); font-size: 15px; line-height: 1.75; }
 .logout { margin-top: 34px; border-top: 1px solid var(--selected); padding-top: 12px; }
 .logout button { color: var(--error); min-height: 44px; }
 .logout p { margin-top: 0; font-size: 13px; }
-.placeholder { text-align: center; margin: 40px auto; max-width: 215px; }
-.placeholder > svg { width: 40px; height: 40px; color: var(--highlight); }
 label { display: flex; gap: 10px; align-items: center; min-height: 52px; cursor: pointer; }
 input { width: 19px; height: 19px; accent-color: var(--accent); }
 .themes { display: flex; gap: 10px; }
