@@ -1,0 +1,13 @@
+'use strict';
+const path = require('node:path');
+const { makeStone } = require('./stone.cjs');
+const home = () => path.join(process.env.LOCALAPPDATA, 'Cyberboss', 'ChatWeb');
+const repo = () => {
+  const root = process.env.CYBERBOSS_SM_ROOT;
+  if (!root || !path.isAbsolute(root)) throw Error('Set CYBERBOSS_SM_ROOT to an absolute path');
+  return root;
+};
+// Keep the new, isolated SM outside Windows Store LocalAppData redirection.
+const privateRoot = () => path.join(require('node:os').homedir(), '.cyberboss', 'chat-web-memory');
+const localStone = () => makeStone(privateRoot(), repo());
+module.exports = { home, repo, localStone, privateRoot };

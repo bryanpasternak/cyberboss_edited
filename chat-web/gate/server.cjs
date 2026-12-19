@@ -127,7 +127,9 @@ function start() {
   if (status.BackendState !== 'Running') throw Error('Tailscale not connected');
   const host = status.Self.DNSName.replace(/\.$/, '');
   const store = access();
-  const chat = require('./chat.cjs').createChat();
+  const stone = process.env.CYBERBOSS_SM_ROOT ? require('./modules/local.cjs').localStone() : undefined;
+  if (stone) stone.target();
+  const chat = require('./chat.cjs').createChat({ stone });
   const server = createServer({ host, store, chat });
   server.listen(45871, '127.0.0.1', () => console.log('Paired chat ready'));
 }

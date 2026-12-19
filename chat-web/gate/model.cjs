@@ -60,7 +60,7 @@ function createModel({ stateDir, scopeId, opening = loadOpening(), fetcher, fixt
   const stream = new AsyncLocalStorage();
   class WebBackend extends GptBackend {
     persona() {
-      return opening.text;
+      return stream.getStore()?.openingText ?? opening.text;
     }
   }
   const gpt = new WebBackend(
@@ -89,7 +89,7 @@ function createModel({ stateDir, scopeId, opening = loadOpening(), fetcher, fixt
           return response;
         }
         if (!response.headers.get('content-type')?.includes('text/event-stream')) return response;
-        const push = stream.getStore();
+        const push = stream.getStore().emit;
         return { ok: true, json: () => completedResponse(response.body, push) };
       },
     },
@@ -104,24 +104,38 @@ function createModel({ stateDir, scopeId, opening = loadOpening(), fetcher, fixt
   gpt.prepare({ options });
   return {
     model: gpt.model,
+    maxHistoryBytes: gpt.contextDefaults.maxHistoryBytes,
     usage() {
       return gpt.client.usageText(scopeId);
     },
-    async reply({ history, text, createdAt, emit }) {
+    async reply({ history, text, createdAt, emit, modules = {} }) {
       const signal = AbortSignal.timeout(150000);
+      const openingText = modules.legacy === false ? opening.personaOnly || '' : opening.text;
+      const additions = { memories: modules.memories || [], summaries: modules.summaries || [] };
+      const extra = Buffer.byteLength(JSON.stringify(JSON.stringify(additions)));
+      const turnOptions = {
+        ...options,
+        effort: modules.effort || options.effort,
+        maxHistoryBytes: Math.min(
+          options.maxHistoryBytes,
+          options.maxRequestBytes - Buffer.byteLength(JSON.stringify(openingText)) - extra - 16384,
+        ),
+      };
+      if (turnOptions.maxHistoryBytes < 1024) throw Error('Selected context exceeds request budget');
       const context = await gpt.buildContext({
         backendId: 'gpt',
         scopeId,
         history,
         selectedAt: 0,
         signal,
-        options,
+        options: turnOptions,
       });
+      Object.assign(context, additions);
       // Keep complete turns when the byte window cuts through an old pair.
       if (context.messages[0]?.role === 'assistant') context.messages.shift();
       const input = [{ kind: 'message', role: 'user', text, createdAt }];
       let reply;
-      await stream.run(emit, () =>
+      await stream.run({ emit, openingText }, () =>
         gpt.sendTurn({
           scopeId,
           context,
