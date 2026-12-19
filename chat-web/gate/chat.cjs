@@ -13,7 +13,13 @@ function reason(e) {
   if (e.status) return 'API 暂时无法回复（HTTP ' + e.status + '），未自动重发。';
   return '没有收到完整回复，请检查电脑网络。未自动重发。';
 }
-function createChat({ stateDir = path.join(process.env.LOCALAPPDATA, 'Cyberboss', 'ChatWeb'), model } = {}) {
+const { createSession, defaults } = require('./modules/session.cjs');
+function createChat({
+  stateDir = path.join(process.env.LOCALAPPDATA, 'Cyberboss', 'ChatWeb'),
+  model,
+  stone,
+  backfill = false,
+} = {}) {
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(path.join(stateDir, 'web-chat.sqlite'));
   db.exec(
@@ -27,6 +33,13 @@ function createChat({ stateDir = path.join(process.env.LOCALAPPDATA, 'Cyberboss'
     db.close();
     throw e;
   }
+  const session = createSession({
+    db,
+    scopeId,
+    stone,
+    backfill,
+    initial: { ...defaults, shared: !!stone, archive: !!stone },
+  });
   const lookup = db.prepare('SELECT * FROM turns WHERE id=?');
   let current = null,
     started = [];
@@ -69,34 +82,29 @@ function createChat({ stateDir = path.join(process.env.LOCALAPPDATA, 'Cyberboss'
     if (current) return emit({ type: 'rejected', detail: '还有一条正在回复，稍后再试' });
     started = started.filter((n) => n > Date.now() - 60000);
     if (started.length >= 12) return emit({ type: 'rejected', detail: '消息太快了，请稍后再试' });
-    const rows = db
-      .prepare('SELECT * FROM turns WHERE answer IS NOT NULL ORDER BY seq DESC LIMIT 25')
-      .all()
-      .reverse();
-    const context = rows.flatMap((r) => [
-      {
-        seq: r.seq * 2 - 1,
-        role: 'user',
-        text: r.prompt,
-        createdAt: new Date(r.sent).toISOString(),
-        kind: 'message',
-      },
-      {
-        seq: r.seq * 2,
-        role: 'assistant',
-        text: r.answer,
-        createdAt: new Date(r.finished).toISOString(),
-        kind: 'message',
-      },
-    ]);
+    const profile = session.policy();
+    const context = require('./modules/history.cjs').historyFor(
+      db,
+      profile.pairs,
+      model.maxHistoryBytes ?? 64000,
+    );
     if (!valid()) return;
     const sent = Date.now();
-    db.prepare('INSERT INTO turns(id,sent,prompt) VALUES (?,?,?)').run(id, sent, text);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = db.prepare('INSERT INTO turns(id,sent,prompt) VALUES (?,?,?)').run(id, sent, text);
+      session.record(row.lastInsertRowid, profile);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
     started.push(sent);
     current = id;
     try {
       emit({ type: 'accepted' });
       const answer = await model.reply({
+        modules: await session.assemble(profile),
         text,
         history: context,
         createdAt: new Date(sent).toISOString(),
@@ -104,6 +112,7 @@ function createChat({ stateDir = path.join(process.env.LOCALAPPDATA, 'Cyberboss'
       });
       if (!answer?.trim()) throw Error('empty response');
       db.prepare('UPDATE turns SET answer=?,finished=? WHERE id=?').run(answer, Date.now(), id);
+      session.schedule();
     } catch (e) {
       db.prepare('UPDATE turns SET problem=? WHERE id=? AND answer IS NULL').run(reason(e), id);
     } finally {
@@ -122,6 +131,7 @@ function createChat({ stateDir = path.join(process.env.LOCALAPPDATA, 'Cyberboss'
     )
       return end(403);
     if (req.method === 'GET') {
+      if (req.url === '/api/session') return json(session.status());
       const page = req.url.match(/^\/api\/history(?:\?before=([1-9]\d{0,14}))?$/);
       if (page) return json(history(Number(page[1])));
       if (req.url === '/api/usage') return json({ model: model.model, usage: model.usage() });
@@ -129,7 +139,7 @@ function createChat({ stateDir = path.join(process.env.LOCALAPPDATA, 'Cyberboss'
       if (req.url.startsWith('/api/turn/') && uuid.test(id)) return json(result(lookup.get(id)));
       return end(404);
     }
-    if (req.method !== 'POST' || req.url !== '/api/chat') return end(404);
+    if (req.method !== 'POST' || !['/api/chat', '/api/session'].includes(req.url)) return end(404);
     if (req.headers.origin !== origin) return end(403);
     if (req.headers['content-type']?.split(';')[0] !== 'application/json') return end(415);
     if (
@@ -145,6 +155,16 @@ function createChat({ stateDir = path.join(process.env.LOCALAPPDATA, 'Cyberboss'
       data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     } catch {
       return end(400);
+    }
+    if (req.url === '/api/session') {
+      if (!valid()) return end(401);
+      if (!stone && (data?.archive || data?.shared)) return end(409);
+      try {
+        session.save(data);
+      } catch {
+        return end(400);
+      }
+      return json(session.status());
     }
     if (
       !data ||
@@ -181,6 +201,15 @@ function createChat({ stateDir = path.join(process.env.LOCALAPPDATA, 'Cyberboss'
       if (!res.destroyed && !res.writableEnded) res.end();
     }
   }
-  return { route, close: () => db.close(), history, send };
+  return {
+    route,
+    close: () => {
+      session.close();
+      db.close();
+    },
+    history,
+    send,
+    session,
+  };
 }
 module.exports = { createChat };
