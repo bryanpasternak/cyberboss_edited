@@ -10,6 +10,7 @@ import { useChat } from './services/chat.ts'
 import { mockChat } from './mocks/chat.ts'
 import { live, webChat } from './services/live.ts'
 
+const brand = (live && import.meta.env.CHAT_WEB_PUBLIC_TITLE) || 'CyberBoss'
 const demo = ref({ stream: true, failNext: false })
 const chat = useChat(live ? webChat : mockChat(demo.value))
 const { items, typing, busy, before, loading, loadFailed } = chat
@@ -83,7 +84,7 @@ onUnmounted(() => {
     <div class="sky" aria-hidden="true"></div>
     <header>
       <button aria-label="打开菜单" aria-haspopup="dialog" @click="drawer?.open()"><Icon name="menu" /></button>
-      <h1 class="brand">CyberBoss</h1>
+      <h1 class="brand">{{ brand }}</h1>
       <button :aria-label="night ? '切换至暮色' : '切换至夜幕'" @click="night = !night">
         <Icon :name="night ? 'sun' : 'moon'" />
       </button>

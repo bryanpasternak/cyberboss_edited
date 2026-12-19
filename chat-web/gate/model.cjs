@@ -82,6 +82,13 @@ function createModel({ stateDir, scopeId, opening = loadOpening(), fetcher, fixt
           body.input[0].role !== 'developer'
         )
           throw Error('unexpected endpoint or payload');
+        // Only a trusted host can supply a complete opening. Browser settings
+        // select the preloaded variant, never raw developer text.
+        if (opening.complete === true) {
+          const text = stream.getStore()?.openingText;
+          if (!text || body.input[0].content?.[0]?.type !== 'input_text') throw Error('missing opening');
+          body.input[0].content[0].text = text;
+        }
         body.stream = true;
         const response = await fetcher(url, { ...init, body: JSON.stringify(body) });
         if (!response.ok) {

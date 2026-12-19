@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build:paired": "npm run check && node gate/build.mjs",
-    "test:paired": "npm run build:paired && node --test gate/*.test.cjs && node gate/mobile.cjs",
+    "test:paired": "npm run build:paired && node --test gate/*.test.cjs gate/modules/*.test.cjs && node gate/mobile.cjs",
     "build": "npm run check && vite build",
     "preview": "vite preview",
     "check": "vue-tsc --noEmit",

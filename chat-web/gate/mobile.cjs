@@ -112,7 +112,12 @@ async function run() {
     await a.reload();
     await a.getByLabel('配对码').waitFor();
     await b.getByLabel('打开菜单').tap();
-    await b.getByRole('button', { name: '用量与设备' }).tap();
+    const drawer = b.getByRole('dialog', { name: '侧边栏', exact: true });
+    await drawer.getByRole('button', { name: '生活', exact: true }).tap();
+    await b.getByRole('main', { name: '生活' }).getByText('今天的家').waitFor();
+    await b.getByLabel('打开菜单').tap();
+    await drawer.getByRole('button', { name: '设置', exact: true }).tap();
+    await b.getByRole('dialog', { name: '设置', exact: true }).getByRole('button', { name: '用量与设备' }).tap();
     await b.getByText('本地测试用量 2').waitFor();
     await b.getByRole('button', { name: '退出这台设备' }).tap();
     await b.getByLabel('配对码').waitFor();

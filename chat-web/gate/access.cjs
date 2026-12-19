@@ -9,7 +9,7 @@ const LIFE = 30 * 24 * 3600;
 const ATTEMPTS = 5;
 const hash = (text) => crypto.createHash('sha256').update(text).digest('hex');
 
-function access(directory = path.join(process.env.LOCALAPPDATA, 'Cyberboss', 'ChatWeb'), now = Date.now) {
+function access(directory = require('./modules/local.cjs').home(), now = Date.now) {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(path.join(directory, 'access.sqlite'));
   db.exec('PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON;');

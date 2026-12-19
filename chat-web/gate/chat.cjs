@@ -15,7 +15,8 @@ function reason(e) {
 }
 const { createSession, defaults } = require('./modules/session.cjs');
 function createChat({
-  stateDir = path.join(process.env.LOCALAPPDATA, 'Cyberboss', 'ChatWeb'),
+  stateDir = require('./modules/local.cjs').home(),
+  opening,
   model,
   stone,
   backfill = false,
@@ -28,7 +29,7 @@ function createChat({
   db.prepare("INSERT OR IGNORE INTO settings VALUES('scope',?)").run(randomUUID());
   const scopeId = db.prepare("SELECT value FROM settings WHERE name='scope'").get().value;
   try {
-    model ??= createModel({ stateDir, scopeId });
+    model ??= createModel({ stateDir, scopeId, opening });
   } catch (e) {
     db.close();
     throw e;

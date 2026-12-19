@@ -13,6 +13,7 @@ const props = defineProps<{
   hasOlder: boolean
 }>()
 const emit = defineEmits<{ older: []; retry: [item: ChatItem] }>()
+const brand = (live && import.meta.env.CHAT_WEB_PUBLIC_TITLE) || 'CyberBoss'
 const feed = ref<HTMLDivElement>()
 const following = ref(true)
 const unread = ref(0)
@@ -140,7 +141,7 @@ defineExpose({ bottom, reveal })
         </div>
         <div v-if="live && !items.length && !loading && !loadFailed" class="welcome">
           <div class="avatar"></div>
-          <strong>CyberBoss</strong>
+          <strong>{{ brand }}</strong>
           <span>GPT-5.6 Sol · 发消息开始聊天</span>
           <small>按 API 用量计费 · 记录保存在家里的电脑上</small>
         </div>

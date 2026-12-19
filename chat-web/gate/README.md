@@ -13,7 +13,7 @@ cd chat-web
 npm ci
 npm test
 npm run build:paired
-node --test gate/*.test.cjs
+node --test gate/*.test.cjs gate/modules/*.test.cjs
 ```
 
 `npm run test:paired` 包含配对版构建、服务端测试和一次本机 HTTPS 浏览器测试。后者需要 Edge（可用 `CHAT_TEST_BROWSER` 指定 Chrome）和 Git for Windows 自带的 OpenSSL 或 PATH 上的 OpenSSL。使用临时证书、虚构回复和隔离数据库，不连接真实账号、不调用付费模型。服务端直接引用仓库内的 GPT 适配器，请保留完整仓库结构。
@@ -30,7 +30,11 @@ powershell -NoProfile -File ..\scripts\set-deepseek-key.ps1 -Provider GPT
 3. 可选：将服务进程的 `CYBERBOSS_CHAT_WEB_CONTEXT_FILE` 设为仓库外一个经过确认的 UTF-8 .md 或 .txt 文件的绝对路径。文件可包含希望使用的人设及手工选出的背景，重启时加载，按开发者消息每轮发给 OpenAI。仅使用可信、已检查的文本。默认只用基础提示，不会自动读取工作区、AGENTS.md、SM 或其他渠道的记录。
 4. 在 `chat-web` 中双击 **Start-Phone-Chat.cmd**。脚本会启动仅监听 127.0.0.1:45871 的服务，并通过 Funnel 的 HTTPS 443 转发这个端口。它会检查已有共享，遇到冲突时先核对 `tailscale serve status --json`；首次授权尚未完成时检查本机 funnel 日志，完成授权后重试。此操作不会设置开机自启。
 5. 双击 **Pair-Phone.cmd**，在手机常用浏览器访问电脑显示的地址，输入八位配对码。十分钟内有效，最多尝试五次。生成新码只替换待用码，成功配对才会替换上一浏览器。浏览器会话有效期 30 天。换浏览器或在微信内置浏览器重新配对，原浏览器下一次请求就会失效。所有获准的浏览器接续同一份记录。
-6. 左上角 →「用量与设备」可查看今日用量、退出。手机不在身边时在电脑上运行 **Revoke-Phone.cmd**，按提示确认。运行 **Stop-Phone-Preview.cmd** 关闭本次 Funnel 和网页服务，关闭后从手机确认无法再访问。退出或停服均不会清空历史。
+6. 左上角 →「设置」→「用量与设备」可查看今日用量、退出。手机不在身边时在电脑上运行 **Revoke-Phone.cmd**，按提示确认。运行 **Stop-Phone-Preview.cmd** 关闭本次 Funnel 和网页服务，关闭后从手机确认无法再访问。退出或停服均不会清空历史。
+
+## 独立运行目录
+
+服务进程可通过 CYBERBOSS_WEB_STATE_DIR 指定聊天、配对和用量目录，用 CYBERBOSS_WEB_SM_DATA 指定新版 SM 的独立数据父目录（其中包含 memory-gateway），CYBERBOSS_SM_ROOT 只定位 SM 源码。使用仓库外的绝对路径；启动、配对、撤销和记忆管理共用同一组配置。迁移先备份、验证后再切换，不允许两个运行实例并行写入。构建时 CHAT_WEB_PUBLIC_TITLE 仅用于界面显示，属于浏览器可见信息，不能放秘密。
 
 ## 数据与费用
 

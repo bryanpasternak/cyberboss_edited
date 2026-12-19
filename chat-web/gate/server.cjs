@@ -118,7 +118,7 @@ function createServer({ host, store, chat, files = filesFromBuild() }) {
   }
   return server;
 }
-function start() {
+function start({ opening } = {}) {
   const { execFileSync } = require('node:child_process');
   const ts = path.join(process.env.ProgramFiles, 'Tailscale', 'tailscale.exe');
   const status = JSON.parse(
@@ -129,7 +129,7 @@ function start() {
   const store = access();
   const stone = process.env.CYBERBOSS_SM_ROOT ? require('./modules/local.cjs').localStone() : undefined;
   if (stone) stone.target();
-  const chat = require('./chat.cjs').createChat({ stone });
+  const chat = require('./chat.cjs').createChat({ stone, opening });
   const server = createServer({ host, store, chat });
   server.listen(45871, '127.0.0.1', () => console.log('Paired chat ready'));
 }
